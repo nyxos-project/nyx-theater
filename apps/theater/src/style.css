@@ -379,7 +379,8 @@ window.theater-window .app-header button.header-action:hover { background: @row_
   outline: none;
 }
 
-window.fullscreen .app-page {
+window.fullscreen .app-page,
+window.fullscreen .app-frame.no-sidebar .app-page {
   margin: 0;
   border: none;
   border-radius: 0;
