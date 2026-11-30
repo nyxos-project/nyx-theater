@@ -113,8 +113,9 @@ pub fn start() {
 pub fn refresh() {
     sync(true);
 }
-/// What changed in `library` since `since`, over its snapshot; None when something was
-/// removed and only a full fetch will do. Jellyfin counts a library's titles as one kind.
+/// What changed in `library` since `since`, without re-reading or rewriting unchanged
+/// rows in SQLite; None when something was removed and only a full fetch will do.
+/// Jellyfin counts a library's titles as one kind.
 fn incremental(
     client: &Client,
     cache: &nyx_media_cache::Cache,
@@ -122,7 +123,7 @@ fn incremental(
     marks: &nyx_media_cache::SyncMarks,
     since: i64,
     cancelled: &AtomicBool,
-) -> Result<Option<crate::sync::Synced>, ProviderError> {
+) -> Result<Option<(Vec<MediaItem>, Vec<u64>)>, ProviderError> {
     let mut changed = vec![];
     for field in [nyx_jellyfin::ChangeField::Metadata, nyx_jellyfin::ChangeField::Watched] {
         let mut next = None;
@@ -141,12 +142,17 @@ fn incremental(
             }
         }
     }
-    let cached = cache
-        .snapshot_items(client.server_id(), &library.id)
+    let mut existing = cache
+        .item_ids(client.server_id(), &library.id)
         .map_err(|_| ProviderError::Failed("Could not read the Jellyfin library cache".into()))?;
-    let (items, added) = crate::sync::apply(cached, changed, 1, |_| Some(0));
+    let mut added = 0u64;
+    for item in &changed {
+        if existing.insert(item.id.id.clone()) {
+            added += 1;
+        }
+    }
     let now = vec![client.count(&library.id)?];
-    Ok(crate::sync::nothing_removed(&marks.counts, &now, &added).then_some((items, now)))
+    Ok(crate::sync::nothing_removed(&marks.counts, &now, &[added]).then_some((changed, now)))
 }
 fn sync(full: bool) {
     let Some(settings) = prefs::get().jellyfin else { return };
@@ -183,10 +189,12 @@ fn sync(full: bool) {
                 let loaded = (|| {
                     if let (crate::sync::Plan::Since(since), Some(marks)) =
                         (crate::sync::plan(marks.as_ref(), 1, sync_started, full), &marks)
-                        && let Some((items, counts)) = incremental(&client, &cache, library, marks, since, &cancelled)?
+                        && let Some((changed, counts)) = incremental(&client, &cache, library, marks, since, &cancelled)?
                     {
-                        publish(Update::Batch(items.clone()))?;
-                        return Ok((items, counts, false));
+                        if !changed.is_empty() {
+                            publish(Update::Batch(changed.clone()))?;
+                        }
+                        return Ok((changed, counts, false));
                     }
                     let mut items = vec![];
                     let mut pending = vec![];
@@ -225,16 +233,23 @@ fn sync(full: bool) {
                         continue;
                     }
                 };
-                cache
-                    .replace_library_since(client.server_id(), &library.id, &items, started)
-                    .map_err(|_| ProviderError::Failed("Could not save the Jellyfin library cache".into()))?;
+                if was_full {
+                    cache
+                        .replace_library_since(client.server_id(), &library.id, &items, started)
+                        .map_err(|_| ProviderError::Failed("Could not save the Jellyfin library cache".into()))?;
+                    all.extend(items);
+                } else {
+                    cache
+                        .patch_library_since(client.server_id(), &library.id, &items, None, started)
+                        .map_err(|_| ProviderError::Failed("Could not save the Jellyfin library cache".into()))?;
+                    all.extend(cache.items(client.server_id(), &library.id).unwrap_or_default());
+                }
                 let full_at = if was_full { sync_started } else { marks.map_or(sync_started, |m| m.full_at) };
                 let _ = cache.set_sync_marks(
                     client.server_id(),
                     &library.id,
                     &nyx_media_cache::SyncMarks { synced_at: sync_started, full_at, counts },
                 );
-                all.extend(items);
             }
             let mut continuing = continuing;
             scope(&mut continuing, &all);

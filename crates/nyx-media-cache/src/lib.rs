@@ -109,6 +109,63 @@ impl Cache {
         Ok(())
     }
 
+    /// Upsert only changed titles (and optionally replace a library's collections)
+    /// without rewriting unchanged rows in SQLite.
+    pub fn patch_library_since(
+        &mut self,
+        server: &ServerId,
+        library: &str,
+        changed: &[MediaItem],
+        collections: Option<&[MediaItem]>,
+        started: i64,
+    ) -> Result<()> {
+        ensure!(
+            changed.iter().chain(collections.into_iter().flatten()).all(|i| &i.id.server == server && i.library_id == library),
+            "Snapshot contains another server or library"
+        );
+        let key = serde_json::to_string(server)?;
+        let tx = self.db.transaction()?;
+        if let Some(collections) = collections {
+            tx.execute(
+                "DELETE FROM media WHERE server=?1 AND library=?2 AND json_extract(metadata, '$.kind')='collection'",
+                params![key, library],
+            )?;
+            for item in collections {
+                tx.execute(
+                    "INSERT INTO media VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(server, library, item) DO UPDATE SET metadata=excluded.metadata",
+                    params![key, library, item.id.id, serde_json::to_string(item)?],
+                )?;
+            }
+        }
+        for item in changed {
+            tx.execute(
+                "INSERT INTO media VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(server, library, item) DO UPDATE SET metadata=excluded.metadata",
+                params![key, library, item.id.id, serde_json::to_string(item)?],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM playback_watch WHERE server=?1 AND library=?2 AND revision<=?3
+             AND EXISTS(SELECT 1 FROM media m WHERE m.server=playback_watch.server AND m.item=playback_watch.item)",
+            params![key, library, started],
+        )?;
+        tx.execute(
+            "INSERT INTO library_snapshots VALUES (?1,?2,?3)
+             ON CONFLICT(server,library) DO UPDATE SET revision=MAX(revision,excluded.revision)",
+            params![key, library, started],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Item IDs currently stored in a library snapshot (index-only scan, no JSON parsing).
+    pub fn item_ids(&self, server: &ServerId, library: &str) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.db.prepare("SELECT item FROM media WHERE server=?1 AND library=?2")?;
+        let rows = stmt.query_map(params![serde_json::to_string(server)?, library], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
     pub fn items(&self, server: &ServerId, library: &str) -> Result<Vec<MediaItem>> {
         let key = serde_json::to_string(server)?;
         let mut stmt = self.db.prepare(

@@ -87,8 +87,59 @@ fn discovery(items: &[MediaItem], year: i64, seed: u64) -> Vec<Vec<MediaItem>> {
         })
         .collect()
 }
-fn continuing(item: &MediaItem) -> bool {
-    item.resume_ms() > 0 && matches!(item.kind, MediaKind::Movie | MediaKind::Episode)
+/// Movies in progress and one episode per active TV series: either the most recently
+/// active in-progress episode, or the next unwatched episode after the last finished one.
+fn continuing_items(selected: &[MediaItem]) -> Vec<MediaItem> {
+    let mut entries: Vec<(Option<i64>, MediaItem)> = Vec::new();
+    let mut by_series: HashMap<&ItemId, Vec<&MediaItem>> = HashMap::new();
+    for item in selected {
+        match item.kind {
+            MediaKind::Movie if item.resume_ms() > 0 => {
+                entries.push((item.watch.updated_at, item.clone()));
+            }
+            MediaKind::Episode => {
+                if let Some(series) = item.series.as_ref() {
+                    by_series.entry(series).or_default().push(item);
+                } else if item.resume_ms() > 0 {
+                    entries.push((item.watch.updated_at, item.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    for episodes in by_series.values() {
+        let Some(active) = episodes
+            .iter()
+            .copied()
+            .filter(|ep| ep.resume_ms() > 0 || (ep.watch.watched && ep.watch.updated_at.is_some()))
+            .max_by_key(|ep| {
+                (ep.watch.updated_at, ep.resume_ms() > 0, ep.season_number.unwrap_or(0), ep.episode_number.unwrap_or(0))
+            })
+        else {
+            continue;
+        };
+        if active.resume_ms() > 0 {
+            entries.push((active.watch.updated_at, active.clone()));
+        } else if let (Some(s), Some(e)) = (active.season_number, active.episode_number) {
+            let next = episodes
+                .iter()
+                .copied()
+                .filter(|ep| !ep.watch.watched)
+                .filter_map(|ep| {
+                    let ns = ep.season_number.filter(|&ns| ns > 0)?;
+                    let ne = ep.episode_number?;
+                    ((ns, ne) > (s, e)).then_some(((ns, ne), ep))
+                })
+                .min_by_key(|(pos, _)| *pos)
+                .map(|(_, ep)| ep);
+            if let Some(next) = next {
+                entries.push((active.watch.updated_at, next.clone()));
+            }
+        }
+    }
+    entries.sort_by(|(a_at, a), (b_at, b)| b_at.cmp(a_at).then_with(|| a.id.id.cmp(&b.id.id)));
+    entries.truncate(12);
+    entries.into_iter().map(|(_, item)| item).collect()
 }
 /// Up to four of the newest movies and shows, leaving out what Continue watching
 /// already shows, those with a backdrop first.
@@ -167,8 +218,8 @@ impl Worker {
                 let loading = request.loading;
                 let root = crate::view_cache::root();
                 let rebuilt = request.items.is_some();
-                // Progress alone changes a few titles; the saved page can catch up at the next rebuild.
-                let save = rebuilt || request.watch.is_empty();
+                // Progress alone changes a few titles; keep Home's saved snapshot current too.
+                let save = rebuilt || request.watch.is_empty() || request.page == "home";
                 if rebuilt || !request.watch.is_empty() {
                     prepared.clear();
                     prepared_order.clear();
@@ -359,14 +410,13 @@ impl Index {
         if !request.watch.is_empty() {
             self.patch_watch(&request.watch);
         }
-        let select = |group: &UnifiedItem, kind: Option<MediaKind>, resume: bool| {
+        let select = |group: &UnifiedItem, kind: Option<MediaKind>| {
             group
                 .sources
                 .iter()
                 .enumerate()
                 .filter(|(_, item)| {
                     kind.is_none_or(|kind| item.kind == kind)
-                        && (!resume || continuing(item))
                         && crate::servers::matches_filter(item, &request.filter)
                         && crate::browse::matches(item, &request.browse.filter, &request.online)
                 })
@@ -382,18 +432,13 @@ impl Index {
         };
         let mut view = View { generation: request.generation, page: request.page.clone(), items: vec![], home: None };
         if matches!(request.page.as_str(), "home" | "discover") {
-            let mut home = Home {
-                continuing: self.groups.iter().filter_map(|group| select(group, None, true)).collect(),
-                ..Default::default()
-            };
-            home.continuing.sort_by_key(|i| std::cmp::Reverse(i.watch.updated_at));
-            home.continuing.truncate(12);
+            let selected: Vec<_> = self.groups.iter().filter_map(|group| select(group, None)).collect();
+            let mut home = Home { continuing: continuing_items(&selected), ..Default::default() };
             for (kind, items) in [(MediaKind::Movie, &mut home.movies), (MediaKind::Series, &mut home.tv)] {
-                *items = self.groups.iter().filter_map(|group| select(group, Some(kind), false)).collect();
+                *items = self.groups.iter().filter_map(|group| select(group, Some(kind))).collect();
                 items.sort_by_key(|i| std::cmp::Reverse(i.added_at));
                 items.truncate(18);
             }
-            let selected: Vec<_> = self.groups.iter().filter_map(|group| select(group, None, false)).collect();
             let episodes: Vec<_> = selected.iter().filter(|i| i.kind == MediaKind::Episode).cloned().collect();
             if !episodes.is_empty() {
                 let recent = nyx_media_model::tv::recently_added_shows(&episodes, &selected);
@@ -484,9 +529,9 @@ impl Index {
                             .into_iter()
                             .filter(|i| kind.is_some() || matches!(i.kind, MediaKind::Movie | MediaKind::Series))
                             .collect();
-                        select(&UnifiedItem { sources }, kind, false)
+                        select(&UnifiedItem { sources }, kind)
                     } else {
-                        select(group, kind, false)
+                        select(group, kind)
                     }
                 })
                 .collect();
@@ -559,9 +604,9 @@ mod tests {
         let mut resumed_movie = item.clone();
         resumed_movie.watch.position_ms = 120000;
         resumed_movie.watch.watched = true;
-        assert!(continuing(&resumed_movie));
+        assert_eq!(continuing_items(&[resumed_movie.clone()]).len(), 1);
         resumed_movie.watch.position_ms = 590000;
-        assert!(!continuing(&resumed_movie));
+        assert!(continuing_items(&[resumed_movie]).is_empty());
         for size in [3600, 20000] {
             let mut input = request(1);
             input.items = Some(
@@ -688,5 +733,57 @@ mod discovery_tests {
         assert!(rows.iter().flatten().all(|i| i.kind != MediaKind::Episode));
         movie.watch.watched = true;
         assert!(discovery(&[movie], 2026, 1)[3].is_empty());
+    }
+}
+
+#[cfg(test)]
+mod continuing_tests {
+    use super::*;
+
+    fn ep(series: &str, id: &str, s: u32, e: u32, watch: WatchState) -> MediaItem {
+        let server = ServerId { provider: ProviderKind::Plex, id: "test".into() };
+        let mut item = nyx_plex::parse_item(
+            &serde_json::json!({"type":"episode","ratingKey":id,"title":format!("Ep {s}x{e}"),"duration":3_600_000}),
+            &server,
+            "5",
+        )
+        .unwrap();
+        item.series = Some(ItemId { server, id: series.into() });
+        item.season_number = Some(s);
+        item.episode_number = Some(e);
+        item.watch = watch;
+        item
+    }
+
+    #[test]
+    fn advances_finished_episodes_skips_specials_and_deduplicates_per_series() {
+        let server = ServerId { provider: ProviderKind::Plex, id: "test".into() };
+        let mut movie = nyx_plex::parse_item(
+            &serde_json::json!({"type":"movie","ratingKey":"100","title":"Movie","duration":6_000_000}),
+            &server,
+            "1",
+        )
+        .unwrap();
+        movie.watch = WatchState { position_ms: 120_000, watched: false, updated_at: Some(200) };
+
+        // Show A: finished S2E7 most recently (t=300) -> should show S2E8, ordered first.
+        let a7 = ep("1", "107", 2, 7, WatchState { position_ms: 0, watched: true, updated_at: Some(300) });
+        let a8 = ep("1", "108", 2, 8, WatchState::default());
+        let a_special = ep("1", "1000", 0, 1, WatchState::default());
+
+        // Show B: finished S1E10 (t=250) -> should advance across seasons to S2E1.
+        let b10 = ep("2", "210", 1, 10, WatchState { position_ms: 0, watched: true, updated_at: Some(250) });
+        let b21 = ep("2", "221", 2, 1, WatchState::default());
+
+        // Show C: two in-progress episodes -> should collapse to the newest one (t=150).
+        let c1 = ep("3", "301", 1, 2, WatchState { position_ms: 500_000, watched: false, updated_at: Some(150) });
+        let c2 = ep("3", "302", 2, 1, WatchState { position_ms: 500_000, watched: false, updated_at: Some(100) });
+
+        // Show D: finished final episode -> omitted.
+        let d1 = ep("4", "401", 1, 1, WatchState { position_ms: 0, watched: true, updated_at: Some(400) });
+
+        let items = vec![movie, a7, a8, a_special, b10, b21, c1, c2, d1];
+        let ids: Vec<String> = continuing_items(&items).into_iter().map(|i| i.id.id).collect();
+        assert_eq!(ids, vec!["108", "221", "100", "301"]);
     }
 }

@@ -1,12 +1,123 @@
 //! Media Player's shared controls, wired to Theater's player session.
 use crate::{playback::Playback, prefs, widgets, window};
-use gtk::{glib, prelude::*};
+use gtk::{gdk, glib, prelude::*};
+use nyx_media_model::{MediaItem, MediaKind};
 use nyx_playback::controls::{self, OsdControls, SeekWidgets, choice, fill_menu};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// Touchpad seeking: seconds per unit of horizontal scroll.
+const SECS_PER_UNIT: f64 = 0.3;
+
+#[derive(Default)]
+struct Swipe {
+    active: bool,
+    /// Some(true) when seeking sideways, Some(false) for volume.
+    sideways: Option<bool>,
+    dx: f64,
+    dy: f64,
+    start_pos: f64,
+    start_vol: f64,
+    target: f64,
+    last_seek: Option<Instant>,
+    generation: u32,
+}
+
+fn finish_swipe(player: &Rc<RefCell<Playback>>, swipe: &RefCell<Swipe>) {
+    let s = std::mem::take(&mut *swipe.borrow_mut());
+    if s.active && s.sideways == Some(true) && player.borrow().has_video() {
+        player.borrow().seek(s.target);
+    }
+    swipe.borrow_mut().generation = s.generation;
+}
+
+fn on_swipe(player: &Rc<RefCell<Playback>>, swipe: &Rc<RefCell<Swipe>>, flash: &Rc<dyn Fn(&str)>, dx: f64, dy: f64) {
+    {
+        let mut s = swipe.borrow_mut();
+        if !s.active {
+            *s = Swipe {
+                active: true,
+                start_pos: player.borrow().position,
+                start_vol: prefs::get().volume,
+                generation: s.generation,
+                ..Default::default()
+            };
+        }
+        s.dx += dx;
+        s.dy += dy;
+        if s.sideways.is_none() && (s.dx.abs() > 6.0 || s.dy.abs() > 6.0) {
+            s.sideways = Some(s.dx.abs() >= s.dy.abs());
+        }
+    }
+    let (sideways, sdx, sdy, start_pos, start_vol, last) = {
+        let s = swipe.borrow();
+        (s.sideways, s.dx, s.dy, s.start_pos, s.start_vol, s.last_seek)
+    };
+    match sideways {
+        Some(true) if player.borrow().has_video() => {
+            let dir = if prefs::get().swipe_reverse { 1.0 } else { -1.0 };
+            let d = player.borrow().duration();
+            let target = (start_pos + dir * sdx * SECS_PER_UNIT).clamp(0.0, if d > 0.5 { d - 0.5 } else { f64::MAX });
+            swipe.borrow_mut().target = target;
+            let delta = target - start_pos;
+            let sign = if delta >= 0.0 { "+" } else { "−" };
+            flash(&format!("{sign}{} · {}", controls::time(delta.abs()), controls::time(target)));
+            if last.is_none_or(|t| t.elapsed() > Duration::from_millis(150)) {
+                swipe.borrow_mut().last_seek = Some(Instant::now());
+                player.borrow().seek_fast(target);
+            }
+        }
+        Some(false) => {
+            let v = (start_vol - sdy * 0.004).clamp(0.0, 1.0);
+            player.borrow().set_volume(v);
+            flash(&format!("Volume {:.0}%", v * 100.0));
+        }
+        _ => {}
+    }
+    // Finish shortly after the fingers stop, in case no scroll-end comes.
+    let g = {
+        let mut s = swipe.borrow_mut();
+        s.generation = s.generation.wrapping_add(1);
+        s.generation
+    };
+    let (p, sw) = (player.clone(), swipe.clone());
+    glib::timeout_add_local_once(Duration::from_millis(300), move || {
+        if sw.borrow().generation == g {
+            finish_swipe(&p, &sw);
+        }
+    });
+}
+
+fn osd_labels(title: &str, media: Option<&MediaItem>) -> (String, String) {
+    match media {
+        Some(item) if item.kind == MediaKind::Episode => {
+            let code = match (item.season_number, item.episode_number) {
+                (Some(s), Some(e)) => format!("S{s} · E{e}"),
+                (Some(s), None) => format!("S{s}"),
+                (None, Some(e)) => format!("E{e}"),
+                (None, None) => String::new(),
+            };
+            let show = item.tv.series_title.as_deref().filter(|s| !s.is_empty());
+            match show {
+                Some(show) => {
+                    let episode = (!item.title.is_empty() && item.title != show).then_some(item.title.as_str());
+                    let sub = [(!code.is_empty()).then_some(code.as_str()), episode]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    (show.to_string(), sub)
+                }
+                None => (title.to_string(), code),
+            }
+        }
+        Some(item) => (item.title.clone(), item.year.map(|y| y.to_string()).unwrap_or_default()),
+        None => (title.to_string(), String::new()),
+    }
+}
 
 pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
     controls::install_icons();
@@ -34,6 +145,34 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
     top.append(&title);
     top.append(&subtitle);
     overlay.add_overlay(&top);
+
+    let flash_label = widgets::label("", "osd-flash");
+    flash_label.add_css_class("mono");
+    flash_label.set_halign(gtk::Align::Center);
+    flash_label.set_valign(gtk::Align::Start);
+    flash_label.set_can_target(false);
+    flash_label.set_visible(false);
+    overlay.add_overlay(&flash_label);
+    let flash_gen = Rc::new(Cell::new(0_u32));
+    let flash: Rc<dyn Fn(&str)> = {
+        let label = flash_label.clone();
+        let generation = flash_gen.clone();
+        Rc::new(move |text: &str| {
+            if !label.is_mapped() {
+                return;
+            }
+            label.set_text(text);
+            label.set_visible(true);
+            let g = generation.get().wrapping_add(1);
+            generation.set(g);
+            let (label, generation) = (label.clone(), generation.clone());
+            glib::timeout_add_local_once(Duration::from_millis(1100), move || {
+                if generation.get() == g {
+                    label.set_visible(false);
+                }
+            });
+        })
+    };
 
     let seek = SeekWidgets::new();
     let options = prefs::get();
@@ -267,10 +406,38 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         }
     });
     picture.add_controller(click);
+
+    // Touchpad: sideways seeks, up/down sets the volume. A mouse wheel
+    // changes the volume, or skips when tilted.
+    let swipe: Rc<RefCell<Swipe>> = Rc::default();
+    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+    let (p, sw, w, f) = (player.clone(), swipe.clone(), wake.clone(), flash.clone());
+    scroll.connect_scroll(move |c, dx, dy| {
+        w();
+        if c.unit() == gdk::ScrollUnit::Wheel {
+            if dy != 0.0 {
+                let v = (prefs::get().volume - dy * 0.05).clamp(0.0, 1.0);
+                p.borrow().set_volume(v);
+                f(&format!("Volume {:.0}%", v * 100.0));
+            } else if dx != 0.0 && p.borrow().has_video() {
+                let delta = prefs::get().seek_seconds as f64 * dx.signum();
+                p.borrow().seek_by(delta);
+                let sign = if delta >= 0.0 { "+" } else { "−" };
+                f(&format!("{sign}{}", controls::time(delta.abs())));
+            }
+            return glib::Propagation::Stop;
+        }
+        on_swipe(&p, &sw, &f, dx, dy);
+        glib::Propagation::Stop
+    });
+    let (p, sw) = (player.clone(), swipe.clone());
+    scroll.connect_scroll_end(move |_| finish_swipe(&p, &sw));
+    overlay.add_controller(scroll);
+
     let weak_player = Rc::downgrade(player);
     let weak_overlay = overlay.downgrade();
     let last_paused = Cell::new(true);
-    let last_title = RefCell::new(String::new());
+    let last_heading = RefCell::new((String::new(), String::new()));
     let last_chapters = RefCell::new(serde_json::Value::Null);
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let (Some(player), Some(overlay)) = (weak_player.upgrade(), weak_overlay.upgrade()) else {
@@ -286,10 +453,13 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         let options = prefs::get();
         controls.root.set_visible(!p.title.is_empty());
         top.set_visible(!p.title.is_empty());
-        let changed_title = *last_title.borrow() != p.title;
+        let heading = osd_labels(&p.title, p.media());
+        let changed_title = *last_heading.borrow() != heading;
         if changed_title {
-            title.set_text(&p.title);
-            *last_title.borrow_mut() = p.title.clone();
+            title.set_text(&heading.0);
+            subtitle.set_text(&heading.1);
+            subtitle.set_visible(!heading.1.is_empty());
+            *last_heading.borrow_mut() = heading;
         }
         let playing = p.loaded && !p.paused;
         crate::inhibit::set_playing(playing);
@@ -326,8 +496,12 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         }
         seek.seek.set_sensitive(p.loaded && duration > 0.0);
         if dragging.get() == 0 {
-            seek.seek.set_value(p.position);
-            seek.pos.set_text(&controls::time(p.position));
+            let pos = {
+                let s = swipe.borrow();
+                if s.active && s.sideways == Some(true) { s.target } else { p.position }
+            };
+            seek.seek.set_value(pos);
+            seek.pos.set_text(&controls::time(pos));
         }
         seek.dur.set_text(&if options.time_left && duration > 0.0 {
             format!("−{}", controls::time(duration - p.position))
@@ -352,4 +526,52 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         glib::ControlFlow::Continue
     });
     overlay
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyx_media_model::{ExternalIds, ItemId, Metadata, ProviderKind, ServerId, TvContext, WatchState};
+
+    fn sample(kind: MediaKind, title: &str) -> MediaItem {
+        MediaItem {
+            id: ItemId { server: ServerId { provider: ProviderKind::Plex, id: "s".into() }, id: "1".into() },
+            library_id: "1".into(),
+            kind,
+            title: title.into(),
+            summary: String::new(),
+            year: None,
+            external_ids: ExternalIds::default(),
+            parent: None,
+            series: None,
+            season_number: None,
+            episode_number: None,
+            duration_ms: None,
+            added_at: None,
+            poster: None,
+            backdrop: None,
+            versions: vec![],
+            watch: WatchState::default(),
+            tv: TvContext::default(),
+            metadata: Metadata::default(),
+        }
+    }
+
+    #[test]
+    fn osd_labels_show_season_and_episode_for_tv() {
+        let mut ep = sample(MediaKind::Episode, "Ozymandias");
+        ep.tv.series_title = Some("Breaking Bad".into());
+        ep.season_number = Some(5);
+        ep.episode_number = Some(14);
+        assert_eq!(osd_labels("Ozymandias", Some(&ep)), ("Breaking Bad".into(), "S5 · E14 · Ozymandias".into()));
+
+        ep.tv.series_title = None;
+        assert_eq!(osd_labels("Ozymandias", Some(&ep)), ("Ozymandias".into(), "S5 · E14".into()));
+
+        let mut movie = sample(MediaKind::Movie, "Dune");
+        movie.year = Some(2021);
+        assert_eq!(osd_labels("Dune", Some(&movie)), ("Dune".into(), "2021".into()));
+
+        assert_eq!(osd_labels("clip.mp4", None), ("clip.mp4".into(), String::new()));
+    }
 }

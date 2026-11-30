@@ -201,6 +201,13 @@ fn build(page: &Page) {
     );
     g.add(&row);
     let (row, _) = widgets::switch_row(
+        "Reverse touchpad seeking",
+        "Flip the direction of horizontal two-finger seeking.",
+        p.swipe_reverse,
+        |on| prefs::update(|p| p.swipe_reverse = on),
+    );
+    g.add(&row);
+    let (row, _) = widgets::switch_row(
         "Show subtitles automatically",
         "Turn on the subtitle track the video or server marks as default. When off, videos start without subtitles; you can still pick a track from the player.",
         p.auto_subtitles,

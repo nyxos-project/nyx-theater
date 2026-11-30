@@ -257,6 +257,53 @@ impl Catalog {
         self.merge(items);
         self.merge(recent);
     }
+    /// Apply an incremental sync in place without cloning/replacing unchanged titles.
+    /// Returns true if any title or collection changed.
+    pub fn finish_incremental(
+        &mut self,
+        server: &ServerId,
+        changed: Vec<MediaItem>,
+        collections: Option<(&[String], Vec<MediaItem>)>,
+        started: i64,
+    ) -> bool {
+        self.watch_floor = started;
+        self.watch.retain(|id, (revision, _)| id.server == *server && *revision > started);
+        let mut any = false;
+        if let Some((libraries, cols)) = collections {
+            let mut old: Vec<&MediaItem> = self
+                .items
+                .iter()
+                .filter(|i| i.id.server == *server && i.kind == MediaKind::Collection && libraries.contains(&i.library_id))
+                .collect();
+            old.sort_by(|a, b| a.id.id.cmp(&b.id.id));
+            let mut new_sorted: Vec<&MediaItem> = cols.iter().collect();
+            new_sorted.sort_by(|a, b| a.id.id.cmp(&b.id.id));
+            if old != new_sorted {
+                self.items.retain(|i| {
+                    !(i.id.server == *server && i.kind == MediaKind::Collection && libraries.contains(&i.library_id))
+                });
+                self.items.extend(cols);
+                self.reindex();
+                any = true;
+            }
+        }
+        for mut item in changed {
+            if let Some((_, watch)) = self.watch.get(&item.id) {
+                item.watch = watch.clone();
+            }
+            if let Some(i) = self.position(&item.id) {
+                if self.items[i] != item {
+                    self.items[i] = item;
+                    any = true;
+                }
+            } else {
+                self.index.insert(item.id.clone(), self.items.len());
+                self.items.push(item);
+                any = true;
+            }
+        }
+        any
+    }
 }
 
 pub struct ConnectionState {

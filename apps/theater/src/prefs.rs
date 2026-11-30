@@ -34,6 +34,8 @@ pub struct Prefs {
     pub up_next_seconds: u32,
     /// Turn on the subtitle track the video or server marks as default.
     pub auto_subtitles: bool,
+    /// Touchpad seeking goes the other way (for natural scrolling).
+    pub swipe_reverse: bool,
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -66,6 +68,7 @@ impl Default for Prefs {
             autoplay_next: true,
             up_next_seconds: 10,
             auto_subtitles: false,
+            swipe_reverse: false,
         }
     }
 }

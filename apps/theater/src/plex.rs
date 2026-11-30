@@ -23,6 +23,7 @@ struct State {
     generation: u64,
     cancelled: Arc<AtomicBool>,
     busy: bool,
+    full: bool,
     error: Option<String>,
     /// Libraries the last refresh couldn't load (their cached titles were kept).
     skipped: Vec<String>,
@@ -80,7 +81,7 @@ pub fn connection_state() -> crate::servers::ConnectionState {
         } else if !s.skipped.is_empty() {
             format!("Plex connected · couldn't refresh {}", s.skipped.join(", "))
         } else if connected && s.busy {
-            "Plex connected · loading library…".into()
+            if s.full { "Plex connected · loading library…".into() } else { "Plex connected · checking for updates…".into() }
         } else if connected {
             "Plex connected".into()
         } else if s.busy {
@@ -140,8 +141,8 @@ fn kind_of(library: &nyx_media_model::Library, item: &MediaItem) -> Option<usize
 fn counts(client: &Client, library: &nyx_media_model::Library) -> Result<Vec<u64>, ProviderError> {
     kinds(library).iter().map(|(kind, _)| client.count(&library.id, *kind)).collect()
 }
-/// What changed in `library` since `since`, over its snapshot; None when something was
-/// removed and only a full fetch will do.
+/// What changed in `library` since `since`, without re-reading or rewriting unchanged
+/// rows in SQLite; None when something was removed and only a full fetch will do.
 fn incremental(
     client: &Client,
     cache: &nyx_media_cache::Cache,
@@ -150,7 +151,7 @@ fn incremental(
     since: i64,
     cancelled: &AtomicBool,
     publish: &mut impl FnMut(Vec<MediaItem>) -> Result<(), ProviderError>,
-) -> Result<Option<crate::sync::Synced>, ProviderError> {
+) -> Result<Option<(Vec<MediaItem>, Vec<MediaItem>, Vec<u64>)>, ProviderError> {
     let mut changed = Vec::new();
     for (kind, _) in kinds(library) {
         for field in [nyx_plex::ChangeField::Metadata, nyx_plex::ChangeField::Watched] {
@@ -177,22 +178,25 @@ fn incremental(
         Err(ProviderError::NotFound) => Vec::new(),
         Err(e) => return Err(e),
     };
-    let cached: Vec<MediaItem> = cache
-        .snapshot_items(client.server_id(), &library.id)
-        .map_err(|_| ProviderError::Failed("Could not read the Plex library cache".into()))?
-        .into_iter()
-        .filter(|i| i.kind != MediaKind::Collection)
-        .collect();
-    let (mut items, added) = crate::sync::apply(cached, changed.clone(), kinds(library).len(), |i| kind_of(library, i));
+    let mut existing = cache
+        .item_ids(client.server_id(), &library.id)
+        .map_err(|_| ProviderError::Failed("Could not read the Plex library cache".into()))?;
+    let mut added = vec![0u64; kinds(library).len()];
+    for item in &changed {
+        if existing.insert(item.id.id.clone())
+            && let Some(k) = kind_of(library, item)
+        {
+            added[k] += 1;
+        }
+    }
     let now = counts(client, library)?;
     if !crate::sync::nothing_removed(&marks.counts, &now, &added) {
         return Ok(None);
     }
     if !changed.is_empty() {
-        publish(changed)?;
+        publish(changed.clone())?;
     }
-    items.extend(collections);
-    Ok(Some((items, now)))
+    Ok(Some((changed, collections, now)))
 }
 /// Find the configured server through the account when its saved address no longer
 /// answers: the client, and its token saved for the new address. None without an
@@ -244,13 +248,21 @@ fn fetch(
         }
     }
 }
+enum LibrarySync {
+    Incremental { changed: Vec<MediaItem>, collections: Vec<MediaItem>, counts: Vec<u64> },
+    Full { items: Vec<MediaItem>, counts: Vec<u64> },
+}
+enum SyncOutcome {
+    Incremental { changed: Vec<MediaItem>, continuing: Vec<MediaItem>, libraries: Vec<String>, collections: Vec<MediaItem> },
+    Full(Vec<MediaItem>),
+}
 enum RefreshEvent {
     /// A library that couldn't be loaded: its title and why.
     Skipped(String, String),
     Cached(Vec<MediaItem>),
     Ready(Client, Vec<nyx_media_model::Library>),
     Batch(Vec<MediaItem>),
-    Finished(Result<Vec<MediaItem>, ProviderError>),
+    Finished(Result<SyncOutcome, ProviderError>),
 }
 fn merge_items(state: &mut State, items: Vec<MediaItem>) {
     state.catalog.merge(items)
@@ -259,11 +271,11 @@ fn sync(full: bool) {
     let Some(settings) = prefs::get().plex else { return };
     let client_id = prefs::get().client_id;
     let (generation, cancelled) = begin();
+    STATE.with(|s| s.borrow_mut().full = full);
     let started = revision();
     let server = settings.server.clone();
     let (send, receive) = async_channel::bounded(2);
     window::status("Connecting to Plex…");
-    crate::library::refresh();
     std::thread::spawn(move || {
         let publish = |event| send.send_blocking(event).map_err(|_| ProviderError::Failed("Refresh cancelled".into()));
         let result = (|| {
@@ -294,11 +306,14 @@ fn sync(full: bool) {
                 .map(|page| {
                     page.items
                         .into_iter()
-                        .filter(|item| matches!(item.kind, MediaKind::Movie | MediaKind::Episode) && item.watch.position_ms > 0)
+                        .filter(|item| matches!(item.kind, MediaKind::Movie | MediaKind::Episode))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            publish(RefreshEvent::Batch(continuing.clone()))?;
+            let mut all_incremental = true;
+            let mut inc_changed = Vec::new();
+            let mut inc_libraries = Vec::new();
+            let mut inc_collections = Vec::new();
             let mut all = Vec::new();
             for library in &libraries {
                 let mut batch = |items| publish(RefreshEvent::Batch(items));
@@ -307,10 +322,10 @@ fn sync(full: bool) {
                 let loaded = (|| {
                     if let (crate::sync::Plan::Since(since), Some(marks)) =
                         (crate::sync::plan(marks.as_ref(), kinds(library).len(), sync_started, full), &marks)
-                        && let Some((items, counts)) =
+                        && let Some((changed, collections, counts)) =
                             incremental(&client, &cache, library, marks, since, &cancelled, &mut batch)?
                     {
-                        return Ok((items, counts, false));
+                        return Ok(LibrarySync::Incremental { changed, collections, counts });
                     }
                     let mut items = fetch(&client, &library.id, false, false, false, &cancelled, &mut batch)?;
                     match fetch(&client, &library.id, true, false, false, &cancelled, &mut batch) {
@@ -323,37 +338,86 @@ fn sync(full: bool) {
                         items.extend(fetch(&client, &library.id, false, true, false, &cancelled, &mut batch)?);
                     }
                     // Without counts the next sync is a full one again.
-                    Ok((items, counts(&client, library).unwrap_or_default(), true))
+                    Ok(LibrarySync::Full { items, counts: counts(&client, library).unwrap_or_default() })
                 })();
                 if cancelled.load(Ordering::Relaxed) {
                     return Err(ProviderError::Failed("Refresh cancelled".into()));
                 }
-                let (items, counts, was_full) = match loaded {
+                let outcome = match loaded {
                     Ok(loaded) => loaded,
                     // Signed out, or the server's gone: that's every library, not this one.
                     Err(e @ (ProviderError::AuthenticationRequired | ProviderError::Offline)) => return Err(e),
                     // One library failing keeps the others; its cached titles stay.
                     Err(e) => {
                         publish(RefreshEvent::Skipped(library.title.clone(), e.to_string()))?;
-                        all.extend(cache.items(client.server_id(), &library.id).unwrap_or_default());
+                        if !all_incremental {
+                            all.extend(cache.items(client.server_id(), &library.id).unwrap_or_default());
+                        }
                         continue;
                     }
                 };
-                cache
-                    .replace_library_since(client.server_id(), &library.id, &items, started)
-                    .map_err(|_| ProviderError::Failed("Could not save the Plex library cache".into()))?;
-                let full_at = if was_full { sync_started } else { marks.map_or(sync_started, |m| m.full_at) };
-                let _ = cache.set_sync_marks(
-                    client.server_id(),
-                    &library.id,
-                    &nyx_media_cache::SyncMarks { synced_at: sync_started, full_at, counts },
-                );
-                all.extend(items);
+                match outcome {
+                    LibrarySync::Incremental { changed, collections, counts } => {
+                        cache
+                            .patch_library_since(client.server_id(), &library.id, &changed, Some(&collections), started)
+                            .map_err(|_| ProviderError::Failed("Could not save the Plex library cache".into()))?;
+                        let full_at = marks.map_or(sync_started, |m| m.full_at);
+                        let _ = cache.set_sync_marks(
+                            client.server_id(),
+                            &library.id,
+                            &nyx_media_cache::SyncMarks { synced_at: sync_started, full_at, counts },
+                        );
+                        if all_incremental {
+                            inc_changed.extend(changed);
+                            inc_libraries.push(library.id.clone());
+                            inc_collections.extend(collections);
+                        } else {
+                            all.extend(cache.items(client.server_id(), &library.id).unwrap_or_default());
+                        }
+                    }
+                    LibrarySync::Full { items, counts } => {
+                        cache
+                            .replace_library_since(client.server_id(), &library.id, &items, started)
+                            .map_err(|_| ProviderError::Failed("Could not save the Plex library cache".into()))?;
+                        let _ = cache.set_sync_marks(
+                            client.server_id(),
+                            &library.id,
+                            &nyx_media_cache::SyncMarks { synced_at: sync_started, full_at: sync_started, counts },
+                        );
+                        if all_incremental {
+                            for prev in &inc_libraries {
+                                all.extend(cache.items(client.server_id(), prev).unwrap_or_default());
+                            }
+                            inc_changed.clear();
+                            inc_libraries.clear();
+                            inc_collections.clear();
+                            all_incremental = false;
+                        }
+                        all.extend(items);
+                    }
+                }
+            }
+            if all_incremental {
+                inc_changed.extend(cache.playback_since(client.server_id(), started).map_err(|_| ProviderError::InvalidResponse)?);
+                return Ok(SyncOutcome::Incremental {
+                    changed: inc_changed,
+                    continuing,
+                    libraries: inc_libraries,
+                    collections: inc_collections,
+                });
             }
             let mut positions: HashMap<_, _> = all.iter().enumerate().map(|(i, item)| (item.id.clone(), i)).collect();
             for item in continuing {
-                // Library pages were fetched later than onDeck; keep their movie state.
-                if !positions.contains_key(&item.id) {
+                if let Some(&index) = positions.get(&item.id) {
+                    // Incremental sync can miss viewOffset updates if lastViewedAt wasn't bumped;
+                    // keep onDeck's watch state when it is at least as recent.
+                    let existing = &all[index].watch;
+                    if item.watch.updated_at > existing.updated_at
+                        || (item.watch.updated_at == existing.updated_at && item.watch.position_ms > existing.position_ms)
+                    {
+                        all[index].watch = item.watch;
+                    }
+                } else {
                     positions.insert(item.id.clone(), all.len());
                     all.push(item);
                 }
@@ -366,7 +430,7 @@ fn sync(full: bool) {
                     all.push(item);
                 }
             }
-            Ok(all)
+            Ok(SyncOutcome::Full(all))
         })();
         let _ = publish(RefreshEvent::Finished(result));
     });
@@ -419,15 +483,23 @@ fn sync(full: bool) {
                             let _ = credentials::delete(&old);
                         });
                     }
-                    STATE.with(|s| {
+                    let had_items = STATE.with(|s| {
                         let mut state = s.borrow_mut();
                         state.items.retain(|i| i.id.server == server);
                         state.client = Some(client);
+                        !state.items.is_empty()
                     });
                     connected = true;
                     crate::artwork::retry_visible();
                     crate::playlists::on_connection_changed();
-                    window::status("Plex connected · loading libraries…");
+                    window::status(if full {
+                        "Plex connected · loading libraries…"
+                    } else {
+                        "Plex connected · checking for updates…"
+                    });
+                    if had_items {
+                        continue;
+                    }
                 }
                 RefreshEvent::Batch(items) => {
                     STATE.with(|s| merge_items(&mut s.borrow_mut(), items));
@@ -440,8 +512,44 @@ fn sync(full: bool) {
                 }
                 RefreshEvent::Finished(result) => {
                     finish(generation);
+                    let mut needs_refresh = true;
                     match result {
-                        Ok(items) => {
+                        Ok(SyncOutcome::Incremental { changed, continuing, libraries, collections }) => {
+                            needs_refresh = STATE.with(|s| {
+                                let mut state = s.borrow_mut();
+                                let mut any = state.catalog.finish_incremental(
+                                    &server,
+                                    changed,
+                                    Some((&libraries, collections)),
+                                    started,
+                                );
+                                for item in continuing {
+                                    if let Some(existing) = state.catalog.items.iter_mut().find(|i| i.id == item.id) {
+                                        if item.watch.updated_at > existing.watch.updated_at
+                                            || (item.watch.updated_at == existing.watch.updated_at
+                                                && item.watch.position_ms > existing.watch.position_ms)
+                                        {
+                                            existing.watch = item.watch;
+                                            any = true;
+                                        }
+                                    } else {
+                                        state.catalog.merge(vec![item]);
+                                        any = true;
+                                    }
+                                }
+                                any
+                            });
+                            let (count, skipped) = STATE.with(|s| (s.borrow().items.len(), s.borrow().skipped.clone()));
+                            if skipped.is_empty() {
+                                window::status(&format!("Plex connected · {count} titles"));
+                            } else {
+                                window::status(&format!(
+                                    "Plex connected · {count} titles · couldn't refresh {}",
+                                    skipped.join(", ")
+                                ));
+                            }
+                        }
+                        Ok(SyncOutcome::Full(items)) => {
                             STATE.with(|s| {
                                 let mut state = s.borrow_mut();
                                 state.catalog.finish(&server, items, started);
@@ -465,7 +573,9 @@ fn sync(full: bool) {
                             window::status(&format!("{error} · keeping loaded and cached titles"));
                         }
                     }
-                    crate::library::refresh();
+                    if needs_refresh {
+                        crate::library::refresh();
+                    }
                     break;
                 }
             }

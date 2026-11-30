@@ -1020,12 +1020,14 @@ fn still_card(item: &MediaItem) -> (gtk::Widget, impl Fn(i32) + 'static) {
     shade.set_hexpand(true);
     shade.set_vexpand(true);
     art.root.add_overlay(&shade);
+    let resuming = item.resume_ms() > 0;
     let play = gtk::Button::from_icon_name("media-playback-start-symbolic");
     play.add_css_class("still-play");
     play.set_halign(gtk::Align::End);
     play.set_valign(gtk::Align::Start);
-    play.set_tooltip_text(Some("Resume"));
-    play.update_property(&[gtk::accessible::Property::Label("Resume")]);
+    let action = if resuming { "Resume" } else { "Play" };
+    play.set_tooltip_text(Some(action));
+    play.update_property(&[gtk::accessible::Property::Label(action)]);
     let selected = item.clone();
     play.connect_clicked(move |_| {
         if !play_item(&selected, false) {
@@ -1046,7 +1048,7 @@ fn still_card(item: &MediaItem) -> (gtk::Widget, impl Fn(i32) + 'static) {
         .duration_ms
         .map(|d| d.saturating_sub(item.watch.position_ms))
         .filter(|l| *l > 0)
-        .map(|l| format!("{} left", runtime(l)));
+        .map(|l| if resuming { format!("{} left", runtime(l)) } else { runtime(l) });
     let place = match (item.season_number, item.episode_number) {
         (Some(s), Some(e)) if item.kind == MediaKind::Episode => Some(format!("S{s} · E{e}")),
         _ => item.year.map(|y| y.to_string()),
@@ -1056,14 +1058,16 @@ fn still_card(item: &MediaItem) -> (gtk::Widget, impl Fn(i32) + 'static) {
     sub.set_max_width_chars(1);
     text.append(&sub);
     art.root.add_overlay(&text);
-    let progress = gtk::ProgressBar::new();
-    progress.add_css_class("still-progress");
-    progress.set_valign(gtk::Align::End);
-    progress.set_can_target(false);
-    progress.set_fraction(
-        item.duration_ms.filter(|d| *d > 0).map_or(0.0, |d| (item.watch.position_ms as f64 / d as f64).clamp(0.0, 1.0)),
-    );
-    art.root.add_overlay(&progress);
+    if resuming {
+        let progress = gtk::ProgressBar::new();
+        progress.add_css_class("still-progress");
+        progress.set_valign(gtk::Align::End);
+        progress.set_can_target(false);
+        progress.set_fraction(
+            item.duration_ms.filter(|d| *d > 0).map_or(0.0, |d| (item.watch.position_ms as f64 / d as f64).clamp(0.0, 1.0)),
+        );
+        art.root.add_overlay(&progress);
+    }
     let selected = item.clone();
     let root = art.root.downgrade();
     let click = gtk::GestureClick::new();
