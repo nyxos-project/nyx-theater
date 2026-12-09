@@ -16,6 +16,8 @@ pub fn desired(source: &MediaItem, target: &MediaItem) -> WatchState {
         watched: source.watch.watched,
         position_ms: if progress_compatible(source, target) {
             source.watch.position_ms.min(target.duration_ms.unwrap_or(u64::MAX))
+        } else if !source.watch.watched && target.watch.watched {
+            0
         } else {
             target.watch.position_ms
         },

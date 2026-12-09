@@ -45,7 +45,10 @@ pub fn selected_minutes() -> u32 {
 }
 
 pub fn remaining_secs() -> Option<u64> {
-    ENDS.with(|e| e.get()).map(|ends| ends.saturating_duration_since(Instant::now()).as_secs())
+    ENDS.with(|e| e.get()).map(|ends| {
+        let d = ends.saturating_duration_since(Instant::now());
+        (d.as_millis() as u64).div_ceil(1000)
+    })
 }
 
 /// Inhibit idle and suspend while a title is actually playing.
@@ -153,6 +156,7 @@ fn fire(player: &Rc<RefCell<Playback>>) {
     player.borrow_mut().close();
     window::leave_fullscreen();
     if !suspend {
+        window::navigate("home");
         window::status("Sleep timer stopped playback");
         return;
     }
@@ -161,9 +165,17 @@ fn fire(player: &Rc<RefCell<Playback>>) {
         if GEN.get() != ticket {
             return;
         }
-        if let Err(error) = Command::new("systemctl").arg("suspend").spawn() {
-            window::status(&format!("Couldn't sleep: {error}"));
-        }
+        std::thread::Builder::new()
+            .name("sleep-suspend".into())
+            .spawn(move || {
+                let res = Command::new("systemctl").arg("suspend").status();
+                glib::idle_add_once(move || match res {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => window::status(&format!("Couldn't sleep: systemctl exited with {status}")),
+                    Err(error) => window::status(&format!("Couldn't sleep: {error}")),
+                });
+            })
+            .ok();
     });
 }
 
@@ -193,8 +205,9 @@ fn update_inhibit() {
 
 fn release() {
     let Some(cookie) = COOKIE.take() else { return };
-    if let Some(win) = window::window()
-        && let Some(app) = win.application()
+    if let Some(app) = window::window()
+        .and_then(|w| w.application())
+        .or_else(|| gtk::gio::Application::default().and_downcast::<gtk::Application>())
     {
         app.uninhibit(cookie);
     }

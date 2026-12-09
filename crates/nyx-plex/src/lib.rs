@@ -16,12 +16,17 @@ const PAGE_SIZE: usize = 100;
 const MAX_BODY: u64 = 16 * 1024 * 1024;
 pub use nyx_media_model::Secret;
 fn http() -> Result<Http> {
-    Http::builder()
+    static CLIENT: std::sync::OnceLock<Http> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let built = Http::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(20))
         .redirect(redirect::Policy::none())
         .build()
-        .map_err(|_| ProviderError::Offline)
+        .map_err(|_| ProviderError::Offline)?;
+    Ok(CLIENT.get_or_init(|| built).clone())
 }
 fn headers(client_id: &str, secret: Option<&Secret>) -> Result<HeaderMap> {
     let mut h = HeaderMap::new();
@@ -195,8 +200,16 @@ impl DiscoveredServer {
                 });
             }
             drop(tx);
-            if let Some(client) = rx.into_iter().flatten().next() {
-                return Ok((client, self.token.clone()));
+            let mut auth_required = false;
+            for res in rx {
+                match res {
+                    Ok(client) => return Ok((client, self.token.clone())),
+                    Err(ProviderError::AuthenticationRequired) => auth_required = true,
+                    Err(_) => {}
+                }
+            }
+            if auth_required {
+                return Err(ProviderError::AuthenticationRequired);
             }
         }
         Err(ProviderError::Failed("This Plex server is unavailable. Retry or use a manual connection.".into()))
@@ -282,21 +295,28 @@ impl Client {
     }
     pub fn list_libraries(&self) -> Result<Vec<Library>> {
         let v = self.get("/library/sections", &[])?;
-        let list = v["MediaContainer"]["Directory"].as_array().ok_or(ProviderError::InvalidResponse)?;
-        list.iter()
+        let c = &v["MediaContainer"];
+        let list = match c.get("Directory") {
+            Some(Value::Array(items)) => items.as_slice(),
+            None if c["size"] == 0 => &[],
+            _ => return Err(ProviderError::InvalidResponse),
+        };
+        Ok(list
+            .iter()
             .filter_map(|entry| {
                 let kind = match entry["type"].as_str()? {
                     "movie" | "clip" => MediaKind::Movie,
                     "show" => MediaKind::Series,
                     _ => return None,
                 };
-                Some(id(entry["key"].as_str().unwrap_or_default()).map(|key| Library {
+                let key = id(entry["key"].as_str().unwrap_or_default()).ok()?;
+                Some(Library {
                     id: key.into(),
                     title: entry["title"].as_str().unwrap_or("Library").into(),
                     kind,
-                }))
+                })
             })
-            .collect()
+            .collect())
     }
     fn page(&self, path: &str, library: &str, cursor: Option<&str>) -> Result<Page<MediaItem>> {
         self.page_kind(path, library, cursor, None)
@@ -378,13 +398,13 @@ impl Client {
         if let Some((key, value)) = &filter {
             query.push((key.as_str(), value.clone()));
         }
+        if start >= 100_000 {
+            return Err(ProviderError::Failed("Plex pagination limit reached".into()));
+        }
         let v = self.get(path, &query)?;
         let c = &v["MediaContainer"];
         if c["offset"].as_u64().is_some_and(|offset| offset != start as u64) {
             return Err(ProviderError::InvalidResponse);
-        }
-        if start >= 100_000 {
-            return Err(ProviderError::Failed("Plex pagination limit reached".into()));
         }
         let raw = match c.get("Metadata") {
             Some(Value::Array(items)) => items.as_slice(),
@@ -444,7 +464,12 @@ impl Client {
         );
         match result {
             Ok(v) => {
-                let raw = v["MediaContainer"]["Metadata"].as_array().ok_or(ProviderError::InvalidResponse)?;
+                let c = &v["MediaContainer"];
+                let raw = match c.get("Metadata") {
+                    Some(Value::Array(items)) => items.as_slice(),
+                    None if c["size"] == 0 => &[],
+                    _ => return Err(ProviderError::InvalidResponse),
+                };
                 Ok(raw.iter().filter_map(|v| parse_item(v, &self.server, "")).filter(|i| items.contains(&i.id)).collect())
             }
             Err(ProviderError::InvalidResponse | ProviderError::NotFound | ProviderError::Unsupported) if items.len() > 1 => {
@@ -457,7 +482,12 @@ impl Client {
         self.validate_item(key)?;
         let v = self.get(
             &format!("/library/metadata/{}", id(&key.id)?),
-            &[("includeGuids", "1".into()), ("includeExtras", "1".into()), ("includeRatings", "1".into())],
+            &[
+                ("includeGuids", "1".into()),
+                ("includeExtras", "1".into()),
+                ("includeRatings", "1".into()),
+                ("includeMarkers", "1".into()),
+            ],
         )?;
         v["MediaContainer"]["Metadata"]
             .as_array()
@@ -483,14 +513,17 @@ impl Client {
         if version.parts.is_empty() || version.parts.len() > 64 {
             return Err(ProviderError::InvalidResponse);
         }
+        let has_duration =
+            item.duration_ms.is_some() || (version.parts.len() > 1 && version.part_durations_ms.iter().all(|&d| d > 0));
         let durations: Vec<_> =
             if version.parts.len() == 1 { vec![item.duration_ms.unwrap_or(1).max(1)] } else { version.part_durations_ms.clone() };
-        let (index, start, total) = nyx_media_model::parts::locate(&durations, request.position_ms)?;
         if durations.len() != version.parts.len() {
             return Err(ProviderError::InvalidResponse);
         }
+        let (index, start, total) = nyx_media_model::parts::locate(&durations, request.position_ms)?;
+        let clamped = request.position_ms.min(total.saturating_sub(1));
         let mut source = if request.mode == PlaybackMode::Transcode {
-            self.transcode_source(&item.id, media_index, index, request.position_ms.saturating_sub(start))?
+            self.transcode_source(&item.id, media_index, index, clamped.saturating_sub(start))?
         } else {
             let mut url = self.url(&version.parts[index])?;
             url.query_pairs_mut().append_pair("X-Plex-Token", self.token.expose());
@@ -507,8 +540,8 @@ impl Client {
                 burned_subtitle: None,
             }
         };
-        source.stream_offset_ms = if request.mode == PlaybackMode::Transcode { request.position_ms } else { start };
-        source.duration_ms = Some(total);
+        source.stream_offset_ms = if request.mode == PlaybackMode::Transcode { clamped } else { start };
+        source.duration_ms = has_duration.then_some(total);
         source.part_end_ms = (version.parts.len() > 1).then_some(start + durations[index]);
         Ok(source)
     }
@@ -616,7 +649,8 @@ impl Client {
                     .send(),
             )?;
         }
-        if !state.watched && state.position_ms > 0 {
+        let near_end = current.duration_ms.is_some_and(|d| d > 0 && state.position_ms >= d.saturating_mul(90) / 100);
+        if state.position_ms > 0 && (state.watched || !near_end) {
             self.timeline(PlaybackProgress {
                 item: item.clone(),
                 version_id: current.versions.first().map(|v| v.id.clone()).unwrap_or_default(),
@@ -661,7 +695,7 @@ impl Client {
 
 pub fn parse_item(v: &Value, server: &ServerId, library: &str) -> Option<MediaItem> {
     let kind = match v["type"].as_str()? {
-        "movie" => MediaKind::Movie,
+        "movie" | "clip" => MediaKind::Movie,
         "show" => MediaKind::Series,
         "season" => MediaKind::Season,
         "episode" => MediaKind::Episode,
@@ -697,7 +731,7 @@ pub fn parse_item(v: &Value, server: &ServerId, library: &str) -> Option<MediaIt
                 .map(String::from)
                 .or_else(|| media["id"].as_u64().map(|n| n.to_string()))
                 .unwrap_or_else(|| index.to_string()),
-            edition: v["editionTitle"].as_str().map(String::from),
+            edition: v["editionTitle"].as_str().filter(|s| !s.is_empty()).map(String::from),
             parts: media["Part"]
                 .as_array()
                 .and_then(|parts| {
@@ -736,7 +770,7 @@ pub fn parse_item(v: &Value, server: &ServerId, library: &str) -> Option<MediaIt
             series_title: (if kind == MediaKind::Episode { v["grandparentTitle"].as_str() } else { v["parentTitle"].as_str() })
                 .map(String::from),
             season_poster: if kind == MediaKind::Episode { art("parentThumb") } else { None },
-            series_poster: art("grandparentThumb"),
+            series_poster: if kind == MediaKind::Season { art("parentThumb") } else { art("grandparentThumb") },
             episode_count: (kind == MediaKind::Season).then(|| v["leafCount"].as_u64().and_then(|n| n.try_into().ok())).flatten(),
         },
         metadata: metadata::parse(v, server, library),

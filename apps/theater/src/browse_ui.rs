@@ -11,7 +11,7 @@ use std::{
 };
 struct Controls {
     sort: gtk::DropDown,
-    reverse: gtk::ToggleButton,
+    direction: gtk::Button,
     chips: gtk::FlowBox,
     count: gtk::Label,
     options: Vec<(String, String)>,
@@ -23,41 +23,69 @@ fn update(page: &str, change: impl FnOnce(&mut State)) {
     crate::library::set_browse(page, state);
     sync(page);
 }
+fn direction_meta(sort: &str, descending: bool) -> (&'static str, &'static str) {
+    let icon = if descending { "view-sort-descending-symbolic" } else { "view-sort-ascending-symbolic" };
+    let tip = match sort {
+        "" | "title" => {
+            if descending {
+                "Descending (Z to A) — click to reverse"
+            } else {
+                "Ascending (A to Z) — click to reverse"
+            }
+        }
+        "newest" | "release" | "year" | "watched" | "episode_added" => {
+            if descending {
+                "Newest first — click to reverse"
+            } else {
+                "Oldest first — click to reverse"
+            }
+        }
+        _ => {
+            if descending {
+                "Highest first — click to reverse"
+            } else {
+                "Lowest first — click to reverse"
+            }
+        }
+    };
+    (icon, tip)
+}
 pub fn controls(page: &'static str, toolbar: &gtk::Box) -> gtk::FlowBox {
-    let options = browse::sorts(page == "tv");
+    let options = browse::sorts_for(page);
     let state = prefs::browse_state(page);
     let sort = widgets::dropdown(&options, &state.sort);
     sort.set_tooltip_text(Some("Sort library"));
     crate::library::fit_dropdown(&sort);
-    let opts = options.clone();
     sort.connect_selected_notify(move |d| {
         if UPDATING.with(|u| u.get()) {
             return;
         }
-        if let Some((key, _)) = opts.get(d.selected() as usize) {
-            update(page, |s| s.sort = key.clone());
+        let key = CONTROLS.with(|c| {
+            c.borrow()
+                .get(page)
+                .and_then(|ctrl| ctrl.options.get(d.selected() as usize))
+                .map(|(k, _)| k.clone())
+        });
+        if let Some(key) = key {
+            update(page, |s| {
+                s.sort = key.clone();
+                s.descending = browse::default_descending(&key);
+            });
         }
     });
     toolbar.append(&sort);
-    let reverse = gtk::ToggleButton::new();
-    reverse.set_icon_name("view-sort-descending-symbolic");
-    reverse.set_tooltip_text(Some("Descending order"));
-    reverse.set_active(state.descending);
-    reverse.connect_toggled(move |b| {
+    let direction = nyx_ui::chrome::status_action("view-sort-ascending-symbolic", "Sort direction", move || {
         if !UPDATING.with(|u| u.get()) {
-            update(page, |s| s.descending = b.is_active());
+            update(page, |s| s.descending = !s.descending);
         }
     });
-    toolbar.append(&reverse);
-    toolbar.append(&nyx_ui::chrome::status_action("media-playlist-shuffle-symbolic", "Reshuffle", move || {
-        update(page, |s| {
-            s.shuffle = s.shuffle.wrapping_add(1);
-            s.sort = "shuffle".into();
-        })
-    }));
-    let button = widgets::labeled_button("theater-filter-symbolic", "Filter");
-    button.connect_clicked(move |_| open(page));
-    toolbar.append(&button);
+    direction.add_css_class("theater-sort-dir");
+    toolbar.append(&direction);
+    if page != "collections" {
+        let button = widgets::labeled_button("theater-filter-symbolic", "Filter");
+        button.connect_clicked(move |_| open(page));
+        toolbar.append(&button);
+    }
     toolbar.append(&nyx_ui::chrome::status_action("starred-symbolic", "Saved views", move || saved(page)));
     let chips = gtk::FlowBox::new();
     chips.set_selection_mode(gtk::SelectionMode::None);
@@ -68,9 +96,9 @@ pub fn controls(page: &'static str, toolbar: &gtk::Box) -> gtk::FlowBox {
     chips.set_margin_start(16);
     chips.set_margin_end(16);
     let count = widgets::label("", "dim");
-    count.set_tooltip_text(Some("Matching titles · ratings coverage"));
+    count.set_tooltip_text(Some("Matching titles"));
     CONTROLS.with(|c| {
-        c.borrow_mut().insert(page.into(), Controls { sort, reverse, chips: chips.clone(), count, options });
+        c.borrow_mut().insert(page.into(), Controls { sort, direction, chips: chips.clone(), count, options });
     });
     sync(page);
     chips
@@ -80,6 +108,12 @@ pub fn count(page: &str, total: usize, rated: usize) {
         if let Some(c) = c.borrow().get(page) {
             let status = crate::metadata::status();
             let sort = prefs::browse_state(page).sort;
+            let noun = match page {
+                "movies" => if total == 1 { "movie" } else { "movies" },
+                "tv" => if total == 1 { "show" } else { "shows" },
+                "collections" => if total == 1 { "collection" } else { "collections" },
+                _ => if total == 1 { "result" } else { "results" },
+            };
             let source = match sort.as_str() {
                 "imdb" => "IMDb",
                 "tmdb" => "TMDB",
@@ -91,9 +125,9 @@ pub fn count(page: &str, total: usize, rated: usize) {
                 _ => "",
             };
             c.count.set_text(&if source.is_empty() {
-                format!("{total} titles · {rated} with ratings")
+                format!("{total} {noun}")
             } else {
-                format!("{total} titles · {source}: {rated} rated")
+                format!("{total} {noun} · {source}: {rated} rated")
             });
             c.count.set_tooltip_text(Some(if status.is_empty() { "Cached metadata · background updates" } else { &status }));
         }
@@ -103,9 +137,19 @@ pub fn sync(page: &str) {
     let state = prefs::browse_state(page);
     UPDATING.with(|u| u.set(true));
     CONTROLS.with(|c| {
-        if let Some(c) = c.borrow().get(page) {
-            c.sort.set_selected(c.options.iter().position(|(k, _)| k == &state.sort).unwrap_or(0) as u32);
-            c.reverse.set_active(state.descending);
+        if let Some(c) = c.borrow_mut().get_mut(page) {
+            let latest = browse::sorts_for(page);
+            if c.options != latest {
+                let labels: Vec<&str> = latest.iter().map(|(_, l)| l.as_str()).collect();
+                c.sort.set_model(Some(&gtk::StringList::new(&labels)));
+                c.options = latest;
+            }
+            let effective_sort = if state.sort == "shuffle" { "title" } else { state.sort.as_str() };
+            c.sort.set_selected(c.options.iter().position(|(k, _)| k == effective_sort).unwrap_or(0) as u32);
+            let (icon, tip) = direction_meta(effective_sort, state.descending);
+            c.direction.set_icon_name(icon);
+            c.direction.set_tooltip_text(Some(tip));
+            c.direction.set_visible(effective_sort != "relevance");
             while let Some(child) = c.chips.first_child() {
                 c.chips.remove(&child);
             }
@@ -358,14 +402,25 @@ fn choices(v: &[&str]) -> Vec<String> {
 pub fn open(page: &str) {
     let page = page.to_owned();
     let snapshot = crate::catalog::snapshot();
+    let page_bg = page.clone();
     nyx_core::cmd::background(
         move || {
             let lists = crate::playlist_store::Store::open().and_then(|s| s.list()).unwrap_or_default();
             let names: BTreeSet<_> = lists.iter().map(|l| l.title.clone()).collect();
+            let scoped: Vec<_> = snapshot
+                .items()
+                .filter(|i| match page_bg.as_str() {
+                    "movies" => i.kind == nyx_media_model::MediaKind::Movie,
+                    "tv" => i.kind == nyx_media_model::MediaKind::Series,
+                    "collections" => i.kind == nyx_media_model::MediaKind::Collection,
+                    _ => matches!(i.kind, nyx_media_model::MediaKind::Movie | nyx_media_model::MediaKind::Series),
+                })
+                .collect();
             let fields =
                 ["genres", "people", "studios", "collections", "certifications", "status", "audio", "subtitles", "editions"];
-            let mut facets = fields.into_iter().map(|field| (field, values(snapshot.items(), field))).collect::<HashMap<_, _>>();
-            let years: BTreeSet<_> = snapshot.items().filter_map(|i| i.year).map(|y| y.to_string()).collect();
+            let mut facets =
+                fields.into_iter().map(|field| (field, values(scoped.iter().copied(), field))).collect::<HashMap<_, _>>();
+            let years: BTreeSet<_> = scoped.iter().filter_map(|i| i.year).map(|y| y.to_string()).collect();
             facets.insert("years", years.into_iter().collect());
             (facets, names.into_iter().collect())
         },
@@ -382,8 +437,13 @@ fn panel(page: &str, facets: HashMap<&'static str, Vec<String>>, playlists: Vec<
     stack.set_transition_duration(if prefs::get().reduce_motion { 0 } else { 160 });
     stack.set_vhomogeneous(false);
     let weak = stack.downgrade();
+    let tabs: Vec<(&str, &str)> = if page == "tv" {
+        vec![("library", "Library"), ("ratings", "Ratings"), ("people", "People")]
+    } else {
+        vec![("library", "Library"), ("media", "Media"), ("ratings", "Ratings"), ("people", "People")]
+    };
     body.append(&widgets::segmented(
-        &widgets::opts(&[("library", "Library"), ("media", "Media"), ("ratings", "Ratings"), ("people", "People")]),
+        &widgets::opts(&tabs),
         "library",
         move |key| {
             if let Some(stack) = weak.upgrade() {
@@ -404,7 +464,9 @@ fn panel(page: &str, facets: HashMap<&'static str, Vec<String>>, playlists: Vec<
             .propagate_natural_height(true)
             .child(&content)
             .build();
-        stack.add_named(&scroll, Some(id));
+        if id != "media" || page != "tv" {
+            stack.add_named(&scroll, Some(id));
+        }
         groups.insert(id, content);
     }
     body.append(&stack);
@@ -498,6 +560,63 @@ fn panel(page: &str, facets: HashMap<&'static str, Vec<String>>, playlists: Vec<
         }
     });
     actions.append(&clear);
+    let save_smart = gtk::Button::with_label("Save as Smart Playlist");
+    save_smart.add_css_class("flat");
+    let p_smart = page.to_owned();
+    let year_s = year.clone();
+    let runtime_s = runtime.clone();
+    let rating_s = rating.clone();
+    let votes_s = votes.clone();
+    let source_s = source.clone();
+    let opts_s = opts.clone();
+    let unwatched_s = unwatched.clone();
+    let inputs_s = inputs.clone();
+    let weak_s = dialog.downgrade();
+    save_smart.connect_clicked(move |_| {
+        let (a, b) = year_s.value();
+        let (c, d) = runtime_s.value();
+        let mut f = Filter {
+            year_min: a,
+            year_max: b,
+            runtime_min: c,
+            runtime_max: d,
+            rating_min: rating_s.value().0,
+            votes_min: votes_s.value().0.map(u64::from),
+            rating_source: if rating_s.value().0.is_some() || votes_s.value().0.is_some() {
+                opts_s.get(source_s.selected() as usize).map(|v| v.0.clone()).unwrap_or_default()
+            } else {
+                String::new()
+            },
+            unwatched: tv && unwatched_s.is_active(),
+            ..Default::default()
+        };
+        macro_rules! fields {
+            ($($field:ident),*) => {
+                $(f.$field = inputs_s.get(stringify!($field)).map(Facet::values).unwrap_or_default();)*
+            };
+        }
+        fields!(watch, genres, certifications, quality, hdr, audio, subtitles, editions, availability, status, people, studios, collections, playlists);
+        let mut st = prefs::browse_state(&p_smart);
+        st.filter = f;
+        let title = if !st.filter.genres.is_empty() {
+            format!("Smart: {}", st.filter.genres.join(", "))
+        } else if !st.filter.collections.is_empty() {
+            format!("Smart: {}", st.filter.collections.join(", "))
+        } else {
+            format!("Smart {} playlist", if p_smart == "tv" { "TV" } else { "Movies" })
+        };
+        let list = crate::playlist_store::Playlist::new_smart(title.clone(), p_smart.clone(), st);
+        if let Ok(store) = crate::playlist_store::Store::open()
+            && store.save(&list).is_ok()
+        {
+            crate::playlists::load_saved();
+            window::status(&format!("Saved smart playlist \"{title}\""));
+        }
+        if let Some(dlg) = weak_s.upgrade() {
+            dlg.close();
+        }
+    });
+    actions.append(&save_smart);
     let spacer = widgets::hbox(0);
     spacer.set_hexpand(true);
     actions.append(&spacer);

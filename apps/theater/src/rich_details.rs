@@ -201,6 +201,7 @@ fn your_rating(i: &MediaItem) -> gtk::Button {
             let (item, pop) = (item.clone(), popover.downgrade());
             pick.connect_clicked(move |_| {
                 metadata::set_personal(item.clone(), Some(value));
+                library::rerender_current();
                 if let Some(p) = pop.upgrade() {
                     p.popdown();
                 }
@@ -214,6 +215,7 @@ fn your_rating(i: &MediaItem) -> gtk::Button {
         let (item, pop) = (item.clone(), popover.downgrade());
         clear.connect_clicked(move |_| {
             metadata::set_personal(item.clone(), None);
+            library::rerender_current();
             if let Some(p) = pop.upgrade() {
                 p.popdown();
             }
@@ -458,8 +460,14 @@ pub fn television(body: &gtk::Box, i: &MediaItem, children: &[MediaItem]) {
         .map(servers::latest_watch)
         .filter(|e| !e.watch.watched)
         .collect();
-    episodes.sort_by_key(|e| (e.season_number, e.episode_number));
-    if let Some(next) = episodes.first() {
+    episodes.sort_by_key(|e| (e.season_number.unwrap_or(0) == 0, e.season_number, e.episode_number));
+    let next = episodes
+        .iter()
+        .filter(|e| e.resume_ms() > 0)
+        .max_by_key(|e| e.watch.updated_at)
+        .cloned()
+        .or_else(|| episodes.into_iter().next());
+    if let Some(next) = next {
         let row = widgets::hbox(4);
         let play = nyx_ui::widgets::icon_button("media-playback-start-symbolic", "Play next unwatched episode");
         let episode = next.clone();

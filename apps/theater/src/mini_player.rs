@@ -80,7 +80,7 @@ pub fn build(overlay: &gtk::Overlay, player: &Rc<RefCell<Playback>>) {
     let play = nyx_ui::widgets::icon_button("media-playback-pause-symbolic", "Pause");
     play.add_css_class("theater-mini-play");
     let fwd = nyx_ui::widgets::icon_button("media-seek-forward-symbolic", "Seek forward");
-    let next = nyx_ui::widgets::icon_button("media-skip-forward-symbolic", "Next in playlist");
+    let next = nyx_ui::widgets::icon_button("media-skip-forward-symbolic", "Next");
     let stop = nyx_ui::widgets::icon_button("window-close-symbolic", "Stop playback");
     for button in [&back, &play, &fwd, &next, &stop] {
         transport.append(button);
@@ -154,8 +154,9 @@ pub fn build(overlay: &gtk::Overlay, player: &Rc<RefCell<Playback>>) {
         let playing = p.loaded && !p.paused;
         play.set_icon_name(if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" });
         play.set_tooltip_text(Some(if playing { "Pause" } else { "Play" }));
-        next.set_visible(crate::playlists::has_queue());
-        next.set_sensitive(crate::playlists::can_step(1));
+        let can_next = crate::playlists::can_step(1);
+        next.set_visible(can_next);
+        next.set_sensitive(can_next);
         glib::ControlFlow::Continue
     });
 }

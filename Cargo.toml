@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/theater", "crates/nyx-media-model", "crates/nyx-media-cache", "crates/nyx-plex", "crates/nyx-jellyfin"]
+members = ["apps/theater", "crates/nyx-media-model", "crates/nyx-media-cache", "crates/nyx-plex", "crates/nyx-jellyfin", "crates/nyx-seerr"]
 
 [workspace.package]
 edition = "2024"

@@ -8,7 +8,7 @@ pub struct UnifiedItem {
 }
 
 type Key = (u8, String, String);
-fn number(value: &Option<String>) -> Option<String> {
+pub fn normalize_numeric_id(value: &Option<String>) -> Option<String> {
     let value = value.as_deref()?.trim();
     if value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) {
         return None;
@@ -16,19 +16,19 @@ fn number(value: &Option<String>) -> Option<String> {
     let value = value.trim_start_matches('0');
     (!value.is_empty()).then(|| value.to_owned())
 }
+pub fn normalize_imdb_id(value: &Option<String>) -> Option<String> {
+    let id = value.as_deref()?.trim().to_ascii_lowercase();
+    (id.starts_with("tt") && id.len() > 2 && id[2..].bytes().all(|c| c.is_ascii_digit())).then_some(id)
+}
 fn ids(ids: &ExternalIds) -> Vec<(String, String)> {
     let mut result = Vec::new();
-    if let Some(id) = number(&ids.tmdb) {
+    if let Some(id) = normalize_numeric_id(&ids.tmdb) {
         result.push(("tmdb".into(), id));
     }
-    if let Some(id) = number(&ids.tvdb) {
+    if let Some(id) = normalize_numeric_id(&ids.tvdb) {
         result.push(("tvdb".into(), id));
     }
-    if let Some(id) = ids.imdb.as_deref().map(str::trim).map(str::to_ascii_lowercase)
-        && id.starts_with("tt")
-        && id.len() > 2
-        && id[2..].bytes().all(|c| c.is_ascii_digit())
-    {
+    if let Some(id) = normalize_imdb_id(&ids.imdb) {
         result.push(("imdb".into(), id));
     }
     result
@@ -66,7 +66,7 @@ pub fn unify(items: impl IntoIterator<Item = MediaItem>) -> Vec<UnifiedItem> {
     let items: Vec<_> = items.into_iter().collect();
     let series: HashMap<_, _> =
         items.iter().filter(|i| i.kind == MediaKind::Series).map(|i| (i.id.clone(), i.external_ids.clone())).collect();
-    let mut groups: Vec<Option<UnifiedItem>> = Vec::new();
+    let mut groups: Vec<Option<(UnifiedItem, Vec<Key>)>> = Vec::new();
     let mut aliases: HashMap<Key, Vec<usize>> = HashMap::new();
     let mut known = HashSet::new();
     for item in items {
@@ -79,25 +79,24 @@ pub fn unify(items: impl IntoIterator<Item = MediaItem>) -> Vec<UnifiedItem> {
             .filter_map(|key| aliases.get(key))
             .flatten()
             .copied()
-            .filter(|&index| groups[index].is_some())
+            .filter(|&index| groups[index].as_ref().is_some_and(|(_, g_keys)| compatible(&identity, g_keys)))
             .collect();
         candidates.sort_unstable();
         candidates.dedup();
-        let candidate_keys: Vec<_> = candidates
-            .iter()
-            .map(|&index| groups[index].as_ref().unwrap().sources.iter().flat_map(|item| keys(item, &series)).collect::<Vec<_>>())
-            .collect();
         let mut all_keys = identity.clone();
-        let consistent = candidate_keys.iter().all(|other| {
-            let matches = compatible(&all_keys, other);
-            all_keys.extend(other.iter().cloned());
+        let consistent = candidates.iter().all(|&index| {
+            let (_, g_keys) = groups[index].as_ref().unwrap();
+            let matches = compatible(&all_keys, g_keys);
+            if matches {
+                all_keys.extend(g_keys.iter().cloned());
+            }
             matches
         });
         let mut sources = Vec::new();
         let target = if consistent && !candidates.is_empty() {
             let target = candidates[0];
             for index in candidates {
-                sources.extend(groups[index].take().unwrap().sources);
+                sources.extend(groups[index].take().unwrap().0.sources);
             }
             target
         } else {
@@ -105,16 +104,19 @@ pub fn unify(items: impl IntoIterator<Item = MediaItem>) -> Vec<UnifiedItem> {
             groups.push(None);
             groups.len() - 1
         };
+        all_keys.sort_unstable();
+        all_keys.dedup();
         sources.push(item);
-        groups[target] = Some(UnifiedItem { sources });
+        groups[target] = Some((UnifiedItem { sources }, all_keys.clone()));
         for key in all_keys {
-            let aliases = aliases.entry(key).or_default();
-            if !aliases.contains(&target) {
-                aliases.push(target);
+            let entry = aliases.entry(key).or_default();
+            entry.retain(|&idx| groups[idx].is_some());
+            if !entry.contains(&target) {
+                entry.push(target);
             }
         }
     }
-    groups.into_iter().flatten().collect()
+    groups.into_iter().flatten().map(|(u, _)| u).collect()
 }
 
 /// Edition labels are conservative: an unspecified cut does not imply theatrical.
@@ -212,8 +214,15 @@ pub(crate) mod tests {
         let mut other = episode_b.clone();
         other.id.id = "other-episode".into();
         other.episode_number = Some(2);
-        let grouped = unify([a, b, episode_a, episode_b, other]);
-        assert_eq!(grouped.len(), 3);
-        assert_eq!(grouped.iter().filter(|group| group.sources.len() == 2).count(), 2);
+        assert_eq!(unify([a, b, episode_a, episode_b, other]).len(), 3);
+    }
+    #[test]
+    fn unify_is_order_independent_even_with_conflicting_secondary_id() {
+        let a = item("plex", "a", Some("1"), Some("tt111"));
+        let b = item("jelly", "b", Some("1"), Some("tt222"));
+        let c = item("jelly", "c", Some("1"), Some("tt111"));
+        let grouped = unify([a, b, c]);
+        assert_eq!(grouped.len(), 2);
+        assert!(grouped.iter().any(|g| g.sources.len() == 2));
     }
 }

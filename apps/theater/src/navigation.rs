@@ -67,8 +67,9 @@ pub fn install(window: &gtk::ApplicationWindow) {
         glib::Propagation::Proceed
     });
     controller.connect_scroll_end(move |_| {
-        let direction = state.borrow().direction();
+        let raw = state.borrow().direction();
         *state.borrow_mut() = Swipe::default();
+        let direction = if crate::prefs::get().swipe_reverse { -raw } else { raw };
         if direction < 0 {
             crate::window::back();
         }

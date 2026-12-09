@@ -1,13 +1,34 @@
 //! Media Player's shared controls, wired to Theater's player session.
 use crate::{playback::Playback, prefs, widgets, window};
 use gtk::{gdk, glib, prelude::*};
-use nyx_media_model::{MediaItem, MediaKind};
+use nyx_media_model::{MarkerKind, MediaItem, MediaKind};
 use nyx_playback::controls::{self, OsdControls, SeekWidgets, choice, fill_menu};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     time::{Duration, Instant},
 };
+
+thread_local! {
+    static SKIP_TRIGGER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static STATS_TOGGLE: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+pub fn trigger_skip() {
+    SKIP_TRIGGER.with(|cb| {
+        if let Some(f) = cb.borrow().as_ref() {
+            f();
+        }
+    });
+}
+
+pub fn toggle_stats() {
+    STATS_TOGGLE.with(|cb| {
+        if let Some(f) = cb.borrow().as_ref() {
+            f();
+        }
+    });
+}
 
 /// Touchpad seeking: seconds per unit of horizontal scroll.
 const SECS_PER_UNIT: f64 = 0.3;
@@ -153,6 +174,68 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
     flash_label.set_can_target(false);
     flash_label.set_visible(false);
     overlay.add_overlay(&flash_label);
+    let spinner = gtk::Spinner::new();
+    spinner.set_halign(gtk::Align::Center);
+    spinner.set_valign(gtk::Align::Center);
+    spinner.set_size_request(40, 40);
+    spinner.set_can_target(false);
+    spinner.set_visible(false);
+    overlay.add_overlay(&spinner);
+
+    let stats_hud = gtk::Label::new(None);
+    stats_hud.add_css_class("theater-stats-hud");
+    stats_hud.set_halign(gtk::Align::Start);
+    stats_hud.set_valign(gtk::Align::Start);
+    stats_hud.set_margin_top(68);
+    stats_hud.set_margin_start(20);
+    stats_hud.set_xalign(0.0);
+    stats_hud.set_can_target(false);
+    stats_hud.set_visible(false);
+    overlay.add_overlay(&stats_hud);
+
+    let skip_pill = widgets::hbox(4);
+    skip_pill.add_css_class("theater-skip-pill");
+    skip_pill.set_halign(gtk::Align::End);
+    skip_pill.set_valign(gtk::Align::End);
+    skip_pill.set_margin_end(24);
+    skip_pill.set_margin_bottom(96);
+    skip_pill.set_visible(false);
+    let skip_btn = gtk::Button::with_label("Skip Intro");
+    skip_btn.add_css_class("suggested-action");
+    skip_btn.set_focus_on_click(false);
+    let skip_cancel = nyx_ui::widgets::icon_button("window-close-symbolic", "Cancel auto-skip");
+    skip_cancel.set_focus_on_click(false);
+    skip_pill.append(&skip_btn);
+    skip_pill.append(&skip_cancel);
+    overlay.add_overlay(&skip_pill);
+
+    let drawer = widgets::vbox(10);
+    drawer.add_css_class("theater-drawer");
+    drawer.set_halign(gtk::Align::End);
+    drawer.set_valign(gtk::Align::Fill);
+    drawer.set_visible(false);
+    let drawer_head = widgets::hbox(8);
+    let drawer_title = widgets::label("Up Next & Queue", "shelf-title");
+    drawer_title.set_hexpand(true);
+    let drawer_close = nyx_ui::widgets::icon_button("window-close-symbolic", "Close drawer");
+    let dw = drawer.downgrade();
+    drawer_close.connect_clicked(move |_| {
+        if let Some(d) = dw.upgrade() {
+            d.set_visible(false);
+        }
+    });
+    drawer_head.append(&drawer_title);
+    drawer_head.append(&drawer_close);
+    drawer.append(&drawer_head);
+    let drawer_list = widgets::vbox(4);
+    let drawer_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .vexpand(true)
+        .child(&drawer_list)
+        .build();
+    drawer.append(&drawer_scroll);
+    overlay.add_overlay(&drawer);
     let flash_gen = Rc::new(Cell::new(0_u32));
     let flash: Rc<dyn Fn(&str)> = {
         let label = flash_label.clone();
@@ -303,6 +386,42 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
                     pop.popdown();
                 }));
             }
+            content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            if kind == "audio" {
+                content.append(&widgets::label("AUDIO SYNC", "popover-heading"));
+                let sync_row = widgets::hbox(6);
+                for (lbl, delta) in [("−0.1s", -0.1), ("Reset", 0.0), ("+0.1s", 0.1)] {
+                    let b = gtk::Button::with_label(lbl);
+                    let p = p.clone();
+                    b.connect_clicked(move |_| p.borrow().set_audio_delay(delta));
+                    sync_row.append(&b);
+                }
+                content.append(&sync_row);
+            } else {
+                content.append(&widgets::label("APPEARANCE & SYNC", "popover-heading"));
+                let size_row = widgets::hbox(6);
+                for (lbl, delta) in [("A−", -0.15), ("A+", 0.15)] {
+                    let b = gtk::Button::with_label(lbl);
+                    let p = p.clone();
+                    b.connect_clicked(move |_| p.borrow().set_sub_scale(delta));
+                    size_row.append(&b);
+                }
+                for (lbl, delta) in [("↑", -4), ("↓", 4)] {
+                    let b = gtk::Button::with_label(lbl);
+                    let p = p.clone();
+                    b.connect_clicked(move |_| p.borrow().set_sub_pos(delta));
+                    size_row.append(&b);
+                }
+                content.append(&size_row);
+                let delay_row = widgets::hbox(6);
+                for (lbl, delta) in [("−0.1s", -0.1), ("Reset", 0.0), ("+0.1s", 0.1)] {
+                    let b = gtk::Button::with_label(lbl);
+                    let p = p.clone();
+                    b.connect_clicked(move |_| p.borrow().set_sub_delay(delta));
+                    delay_row.append(&b);
+                }
+                content.append(&delay_row);
+            }
         });
     }
     let p = player.clone();
@@ -358,9 +477,81 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         p.set_number("sub-pos", position.clamp(50.0, 100.0));
     });
     let (sleep, sleep_left) = crate::inhibit::install_button(player);
+    let queue_btn = nyx_ui::widgets::icon_button("view-list-symbolic", "Queue & Episodes");
+    queue_btn.add_css_class("osd-button");
+    {
+        let p = player.clone();
+        let d = drawer.clone();
+        let dl = drawer_list.clone();
+        let dt = drawer_title.clone();
+        queue_btn.connect_clicked(move |_| {
+            let next = !d.is_visible();
+            if next {
+                while let Some(c) = dl.first_child() {
+                    dl.remove(&c);
+                }
+                let (q_items, q_idx) = crate::playlists::queue_snapshot();
+                if !q_items.is_empty() {
+                    dt.set_text("Playing Queue");
+                    for (idx, item) in q_items.iter().enumerate() {
+                        let btn = gtk::Button::with_label(&format!(
+                            "{}{}",
+                            if q_idx == Some(idx) { "▶ " } else { "" },
+                            item.title
+                        ));
+                        btn.set_halign(gtk::Align::Fill);
+                        if q_idx == Some(idx) {
+                            btn.add_css_class("suggested-action");
+                        }
+                        let dw = d.downgrade();
+                        btn.connect_clicked(move |_| {
+                            crate::playlists::jump_queue(idx);
+                            if let Some(d) = dw.upgrade() {
+                                d.set_visible(false);
+                            }
+                        });
+                        dl.append(&btn);
+                    }
+                } else if let Some(media) = p.borrow().media().cloned()
+                    && let Some(series_id) = media.series.clone()
+                {
+                    dt.set_text("Episodes");
+                    let mut eps = crate::catalog::snapshot().episodes(&series_id);
+                    eps.sort_by_key(|e| (e.season_number.unwrap_or(0) == 0, e.season_number, e.episode_number));
+                    for ep in eps {
+                        let current = ep.id == media.id;
+                        let s = ep.season_number.unwrap_or(0);
+                        let e = ep.episode_number.unwrap_or(0);
+                        let btn = gtk::Button::with_label(&format!(
+                            "{}S{s}E{e} · {}",
+                            if current { "▶ " } else { "" },
+                            ep.title
+                        ));
+                        btn.set_halign(gtk::Align::Fill);
+                        if current {
+                            btn.add_css_class("suggested-action");
+                        }
+                        let dw = d.downgrade();
+                        btn.connect_clicked(move |_| {
+                            crate::library::play_item(&ep, false);
+                            if let Some(d) = dw.upgrade() {
+                                d.set_visible(false);
+                            }
+                        });
+                        dl.append(&btn);
+                    }
+                } else {
+                    dt.set_text("Queue");
+                    dl.append(&widgets::label("No active queue or show episodes.", "dim"));
+                }
+            }
+            d.set_visible(next);
+        });
+    }
     if let Some(row) = controls.full.parent() {
         sleep_left.insert_before(&row, Some(&controls.full));
         sleep.insert_before(&row, Some(&controls.full));
+        queue_btn.insert_before(&row, Some(&controls.full));
     }
     let wake = controls::install_autohide(
         &overlay,
@@ -434,9 +625,74 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
     scroll.connect_scroll_end(move |_| finish_swipe(&p, &sw));
     overlay.add_controller(scroll);
 
+    let dismissed_marker: Rc<RefCell<Option<(MarkerKind, u64)>>> = Rc::new(RefCell::new(None));
+    let countdown_start: Rc<RefCell<Option<(MarkerKind, u64, Instant)>>> = Rc::new(RefCell::new(None));
+    let active_skip: Rc<RefCell<Option<(MarkerKind, u64, u64)>>> = Rc::new(RefCell::new(None));
+    let perform_skip: Rc<dyn Fn()> = {
+        let player = player.clone();
+        let active_skip = active_skip.clone();
+        let dismissed_marker = dismissed_marker.clone();
+        let countdown_start = countdown_start.clone();
+        let skip_pill = skip_pill.downgrade();
+        let flash = flash.clone();
+        Rc::new(move || {
+            let Some((kind, start_ms, end_ms)) = *active_skip.borrow() else { return };
+            *dismissed_marker.borrow_mut() = Some((kind, start_ms));
+            *countdown_start.borrow_mut() = None;
+            if let Some(pill) = skip_pill.upgrade() {
+                pill.set_visible(false);
+            }
+            if kind == MarkerKind::Credits && crate::playlists::can_step(1) {
+                crate::playlists::advance(1);
+                flash("Next episode");
+            } else {
+                player.borrow().seek(end_ms as f64 / 1000.0);
+                flash(if kind == MarkerKind::Intro { "Skipped intro" } else { "Skipped credits" });
+            }
+        })
+    };
+    {
+        let do_skip = perform_skip.clone();
+        skip_btn.connect_clicked(move |_| do_skip());
+        let do_skip_kb = perform_skip.clone();
+        SKIP_TRIGGER.with(|slot| *slot.borrow_mut() = Some(do_skip_kb));
+        let (active_skip, dismissed_marker, countdown_start, skip_pill_w) = (
+            active_skip.clone(),
+            dismissed_marker.clone(),
+            countdown_start.clone(),
+            skip_pill.downgrade(),
+        );
+        skip_cancel.connect_clicked(move |_| {
+            if let Some((kind, start_ms, _)) = *active_skip.borrow() {
+                *dismissed_marker.borrow_mut() = Some((kind, start_ms));
+            }
+            *countdown_start.borrow_mut() = None;
+            if let Some(pill) = skip_pill_w.upgrade() {
+                pill.set_visible(false);
+            }
+        });
+    }
+    {
+        let hud_w = stats_hud.downgrade();
+        let p = player.clone();
+        STATS_TOGGLE.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::new(move || {
+                if let Some(hud) = hud_w.upgrade() {
+                    let show = !hud.is_visible();
+                    if show {
+                        hud.set_text(&p.borrow().stats_summary());
+                    }
+                    hud.set_visible(show);
+                }
+            }));
+        });
+    }
+
     let weak_player = Rc::downgrade(player);
     let weak_overlay = overlay.downgrade();
     let last_paused = Cell::new(true);
+    let last_step = Cell::new((false, false));
+    let last_buffering = Cell::new(false);
     let last_heading = RefCell::new((String::new(), String::new()));
     let last_chapters = RefCell::new(serde_json::Value::Null);
     glib::timeout_add_local(Duration::from_millis(200), move || {
@@ -448,18 +704,90 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
             return glib::ControlFlow::Continue;
         }
         let p = player.borrow();
-        controls.prev.set_sensitive(crate::playlists::can_step(-1));
-        controls.next.set_sensitive(crate::playlists::can_step(1));
+        let step = (crate::playlists::can_step(-1), crate::playlists::can_step(1));
+        if last_step.replace(step) != step {
+            controls.prev.set_sensitive(step.0);
+            controls.next.set_sensitive(step.1);
+        }
+        let buffering = p.is_buffering() && !p.paused;
+        if last_buffering.replace(buffering) != buffering {
+            spinner.set_spinning(buffering);
+            spinner.set_visible(buffering);
+        }
         let options = prefs::get();
         controls.root.set_visible(!p.title.is_empty());
         top.set_visible(!p.title.is_empty());
         let heading = osd_labels(&p.title, p.media());
         let changed_title = *last_heading.borrow() != heading;
         if changed_title {
+            *dismissed_marker.borrow_mut() = None;
+            *countdown_start.borrow_mut() = None;
             title.set_text(&heading.0);
             subtitle.set_text(&heading.1);
             subtitle.set_visible(!heading.1.is_empty());
             *last_heading.borrow_mut() = heading;
+        }
+        if stats_hud.is_visible() {
+            stats_hud.set_text(&p.stats_summary());
+        }
+        let mut auto_skip_now = false;
+        let pos_ms = (p.position * 1000.0).max(0.0) as u64;
+        let active_marker = if p.loaded {
+            p.markers()
+                .into_iter()
+                .find_map(|m| m.kind.filter(|_| pos_ms >= m.start_ms && pos_ms + 500 < m.end_ms).map(|k| (k, m.start_ms, m.end_ms)))
+        } else {
+            None
+        };
+        if let Some((kind, start_ms, end_ms)) = active_marker {
+            let (mode, delay) = match kind {
+                MarkerKind::Intro => (options.skip_intro_mode.as_str(), options.skip_intro_delay_secs),
+                MarkerKind::Credits => (options.skip_credits_mode.as_str(), options.skip_credits_delay_secs),
+            };
+            if mode == "off" || *dismissed_marker.borrow() == Some((kind, start_ms)) {
+                *active_skip.borrow_mut() = None;
+                skip_pill.set_visible(false);
+            } else {
+                *active_skip.borrow_mut() = Some((kind, start_ms, end_ms));
+                if mode == "auto" {
+                    if delay == 0 {
+                        auto_skip_now = true;
+                    } else {
+                        let started = {
+                            let mut cs = countdown_start.borrow_mut();
+                            match *cs {
+                                Some((k, s, t)) if k == kind && s == start_ms => t,
+                                _ => {
+                                    let now = Instant::now();
+                                    *cs = Some((kind, start_ms, now));
+                                    now
+                                }
+                            }
+                        };
+                        let elapsed = started.elapsed().as_secs() as u32;
+                        if elapsed >= delay {
+                            auto_skip_now = true;
+                        } else {
+                            let left = delay - elapsed;
+                            skip_btn.set_label(&format!(
+                                "Skipping {} in {left}…",
+                                if kind == MarkerKind::Intro { "intro" } else { "credits" }
+                            ));
+                            skip_cancel.set_visible(true);
+                            skip_pill.set_visible(true);
+                        }
+                    }
+                } else {
+                    *countdown_start.borrow_mut() = None;
+                    skip_btn.set_label(if kind == MarkerKind::Intro { "Skip Intro" } else { "Skip Credits" });
+                    skip_cancel.set_visible(false);
+                    skip_pill.set_visible(true);
+                }
+            }
+        } else {
+            *active_skip.borrow_mut() = None;
+            *countdown_start.borrow_mut() = None;
+            skip_pill.set_visible(false);
         }
         let playing = p.loaded && !p.paused;
         crate::inhibit::set_playing(playing);
@@ -517,9 +845,12 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         if let Some(w) = window::window() {
             controls.full.set_icon_name(if w.is_fullscreen() { "view-restore-symbolic" } else { "view-fullscreen-symbolic" });
         }
-        // Drop the borrow before wake queries playback through the shared callback.
+        // Drop the borrow before wake or skip queries playback through the shared callback.
         let changed = last_paused.replace(p.paused) != p.paused || changed_title;
         drop(p);
+        if auto_skip_now {
+            perform_skip();
+        }
         if changed {
             wake();
         }

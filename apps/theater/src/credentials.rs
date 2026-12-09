@@ -11,11 +11,13 @@ fn failure() -> ProviderError {
     ProviderError::Failed("Unlock the desktop keyring and make sure libsecret is installed".into())
 }
 fn missing_or_failed(output: &Output) -> ProviderError {
-    if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
-        ProviderError::AuthenticationRequired
-    } else {
-        failure()
+    if output.status.code() == Some(1) && output.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.to_ascii_lowercase().contains("locked") && !stderr.to_ascii_lowercase().contains("cannot") {
+            return ProviderError::AuthenticationRequired;
+        }
     }
+    failure()
 }
 fn tool(verb: &str, provider: &str, address: &str) -> Command {
     let mut command = Command::new("secret-tool");
@@ -27,15 +29,31 @@ fn tool(verb: &str, provider: &str, address: &str) -> Command {
     command
 }
 fn wait_output(mut child: Child, limit: Duration) -> Result<Output> {
+    let stdout = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+    let stderr = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().map_err(|_| failure()),
-            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            Ok(Some(status)) => {
+                let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+                let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+                return Ok(Output { status, stdout: out, stderr: err });
+            }
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(25)),
             _ => {
                 let _ = child.kill();
-                child.stdout.take();
-                child.stderr.take();
                 let _ = child.wait();
                 return Err(ProviderError::Failed(
                     "The desktop keyring did not respond. Unlock it, then retry the connection.".into(),
@@ -95,6 +113,15 @@ pub fn load_account() -> Result<Secret> {
 }
 pub fn delete_account() -> Result<()> {
     delete_for(ACCOUNT.0, ACCOUNT.1)
+}
+pub fn save_seerr(address: &str, secret: &Secret) -> Result<()> {
+    save_for("seerr", address, secret)
+}
+pub fn load_seerr(address: &str) -> Result<Secret> {
+    load_for("seerr", address)
+}
+pub fn delete_seerr(address: &str) -> Result<()> {
+    delete_for("seerr", address)
 }
 
 #[cfg(test)]

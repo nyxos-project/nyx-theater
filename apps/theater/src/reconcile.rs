@@ -62,27 +62,37 @@ pub fn open() {
     let looking = widgets::label("Looking for titles whose watch state differs…", "dim");
     content.append(&looking);
     let items = servers::items();
+    let alive_ui = alive.clone();
     nyx_core::cmd::background(
         move || unify(items),
         move |groups| {
+            if !alive_ui.load(Ordering::Relaxed) {
+                return;
+            }
             content.remove(&looking);
-            let mut count = 0;
+            let mut count = 0usize;
+            let mut omitted = 0usize;
+            const MAX_RENDERED: usize = 100;
             for group in groups {
                 for (left, source) in group.sources.iter().enumerate() {
                     if !matches!(source.kind, MediaKind::Movie | MediaKind::Episode) {
                         continue;
                     }
                     for target in group.sources.iter().skip(left + 1) {
-                        if source.id.server.provider == target.id.server.provider
-                            || (source.watch.watched == target.watch.watched
-                                && source.watch.position_ms.abs_diff(target.watch.position_ms) <= 5000)
-                        {
+                        let compatible = progress_compatible(source, target);
+                        let same_state = source.watch.watched == target.watch.watched
+                            && (!compatible || source.resume_ms().abs_diff(target.resume_ms()) <= 5000);
+                        if source.id.server.provider == target.id.server.provider || same_state {
                             continue;
                         }
                         let (Some(a), Some(b)) = (servers::client(&source.id.server), servers::client(&target.id.server)) else {
                             continue;
                         };
                         count += 1;
+                        if count > MAX_RENDERED {
+                            omitted += 1;
+                            continue;
+                        }
                         let card = widgets::vbox(8);
                         card.add_css_class("group-list");
                         let title = widgets::label(&source.title, "settings-option-title");
@@ -100,7 +110,6 @@ pub fn open() {
                             card.append(&state);
                         }
                         let actions = widgets::hbox(8);
-                        let compatible = progress_compatible(source, target);
                         for (from, to, _client, label) in [
                             (source.clone(), target.clone(), b.clone(), a.label()),
                             (target.clone(), source.clone(), a.clone(), b.label()),
@@ -136,7 +145,6 @@ pub fn open() {
                                 let weak = button.downgrade();
                                 let (from, to, alive, message, weak_card) =
                                     (from.clone(), to.clone(), alive.clone(), message.clone(), weak_card.clone());
-                                let revision = servers::revision();
                                 let worker_job = job.clone();
                                 nyx_core::cmd::background(
                                     move || {
@@ -153,18 +161,19 @@ pub fn open() {
                                         let state = desired(&source, &target);
                                         let mut result = client.apply_watch(&target.id, &state)?;
                                         result.library_id = to.library_id;
+                                        let revision = servers::revision();
                                         servers::database()?.record_playback(&result, revision).map_err(|_| {
                                             ProviderError::Failed(
                                                 "State updated, but the local cache could not be saved. Refresh libraries."
                                                     .into(),
                                             )
                                         })?;
-                                        Ok(result)
+                                        Ok((result, revision))
                                     },
                                     move |result| {
                                         finish(&job);
                                         match result {
-                                            Ok(item) => {
+                                            Ok((item, revision)) => {
                                                 servers::playback_watch(item, revision);
                                                 if let Some(card) = weak_card.upgrade() {
                                                     card.set_sensitive(false)
@@ -190,6 +199,11 @@ pub fn open() {
             }
             if count == 0 {
                 content.append(&widgets::label("No conflicting watch state between connected servers.", "dim"));
+            } else if omitted > 0 {
+                content.append(&widgets::label(
+                    &format!("Showing the first {MAX_RENDERED} of {count} conflicts. Resolve these and reopen to continue."),
+                    "dim",
+                ));
             }
         },
     );

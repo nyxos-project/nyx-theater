@@ -16,7 +16,7 @@ use std::{
 };
 use url::Url;
 type Result<T> = std::result::Result<T, ProviderError>;
-const FIELDS: &str = "Overview,ProviderIds,MediaSources,MediaStreams,DateCreated,ParentId,ChildCount,Genres,People,Studios,Taglines,ProductionLocations,OriginalTitle,DateLastMediaAdded";
+const FIELDS: &str = "Overview,ProviderIds,MediaSources,MediaStreams,DateCreated,ParentId,ChildCount,RecursiveItemCount,Genres,People,Studios,Taglines,ProductionLocations,OriginalTitle,DateLastMediaAdded";
 fn invalid() -> ProviderError {
     ProviderError::InvalidResponse
 }
@@ -76,7 +76,7 @@ fn response(result: reqwest::Result<Response>) -> Result<Response> {
 }
 fn json_body(response: Response) -> Result<Value> {
     let mut bytes = vec![];
-    response.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
+    response.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| ProviderError::Offline)?;
     if bytes.len() > 16 * 1024 * 1024 {
         return Err(invalid());
     }
@@ -199,7 +199,7 @@ impl Client {
         extra: &[(&'static str, String)],
     ) -> Result<Page<MediaItem>> {
         let start = cursor.unwrap_or("0").parse::<usize>().map_err(|_| invalid())?;
-        if start >= 50_000 {
+        if start >= 250_000 {
             return Err(ProviderError::Failed("Jellyfin library limit reached".into()));
         }
         let mut query = vec![
@@ -240,12 +240,15 @@ impl Client {
                 ("userId", self.user.clone()),
                 ("includeItemTypes", "Playlist".into()),
                 ("recursive", "true".into()),
-                ("fields", FIELDS.into()),
+                ("fields", "ChildCount".into()),
                 ("startIndex", start.to_string()),
                 ("limit", "100".into()),
             ],
         )?;
         let raw = value["Items"].as_array().ok_or_else(invalid)?;
+        if value["StartIndex"].as_u64().is_some_and(|offset| offset != start as u64) {
+            return Err(invalid());
+        }
         let end = start + raw.len();
         let items = raw
             .iter()
@@ -325,8 +328,9 @@ impl Client {
         let (parent, types) = library_scope(library);
         let mut page = self.page(library, parent, types, true, cursor, false, extra)?;
         for item in &mut page.items {
-            if item.versions.iter().any(|version| version.parts.len() > 1) {
-                let mut full = self.detail(&item.id)?;
+            if item.versions.iter().any(|version| version.parts.len() > 1)
+                && let Ok(mut full) = self.detail(&item.id)
+            {
                 full.library_id = library.into();
                 *item = full;
             }
@@ -359,15 +363,31 @@ impl Client {
 
         if raw["PartCount"].as_u64().unwrap_or(1) > 1 {
             let mut aggregate = None;
-            for version in &mut full.versions {
+            let raw_sources = raw["MediaSources"].as_array();
+            for (v_idx, version) in full.versions.iter_mut().enumerate() {
                 let parent = if id(&version.id).is_ok() { version.id.as_str() } else { item.id.as_str() };
                 let value = self.get(&format!("Videos/{parent}/AdditionalParts"), &[("userId", self.user.clone())])?;
                 let parts = value["Items"].as_array().ok_or_else(invalid)?;
-                if parts.len() + 1 != raw["PartCount"].as_u64().unwrap_or(1) as usize || parts.len() > 63 {
+                if parts.len() > 63 {
                     return Err(invalid());
                 }
+                if parts.is_empty() {
+                    version.parts = vec![format!("{}/{}", item.id, version.id)];
+                    let ticks = raw_sources
+                        .and_then(|s| s.get(v_idx))
+                        .and_then(|s| s["RunTimeTicks"].as_u64())
+                        .or_else(|| raw["RunTimeTicks"].as_u64());
+                    version.part_durations_ms = vec![ticks.unwrap_or(0) / 10_000];
+                    continue;
+                }
+                let head_duration = raw_sources
+                    .and_then(|s| s.get(v_idx))
+                    .and_then(|s| s["RunTimeTicks"].as_u64())
+                    .or_else(|| raw["RunTimeTicks"].as_u64())
+                    .ok_or_else(invalid)?
+                    / 10_000;
                 version.parts = vec![format!("{}/{}", item.id, version.id)];
-                version.part_durations_ms = vec![raw["RunTimeTicks"].as_u64().ok_or_else(invalid)? / 10000];
+                version.part_durations_ms = vec![head_duration];
                 let mut states = vec![(version.part_durations_ms[0], full.watch.clone())];
                 for part in parts {
                     let key = id(part["Id"].as_str().ok_or_else(invalid)?)?;
@@ -411,17 +431,23 @@ impl Client {
         self.validate(&request.item)?;
         let metadata = self.detail(&request.item)?;
         let version = metadata.versions.iter().find(|version| version.id == request.version_id).ok_or(ProviderError::NotFound)?;
+        let has_duration =
+            metadata.duration_ms.is_some() || (version.parts.len() > 1 && version.part_durations_ms.iter().all(|&d| d > 0));
         let durations = if version.parts.len() == 1 {
             vec![metadata.duration_ms.unwrap_or(1).max(1)]
         } else {
             version.part_durations_ms.clone()
         };
+        if durations.len() != version.parts.len() {
+            return Err(invalid());
+        }
         let (index, start, total) = nyx_media_model::parts::locate(&durations, request.position_ms)?;
+        let clamped = request.position_ms.min(total.saturating_sub(1));
         let (part_id, source_id) = version.parts.get(index).and_then(|part| part.split_once('/')).ok_or_else(invalid)?;
         let part = PlaybackRequest {
             item: ItemId { server: self.server.clone(), id: part_id.into() },
             version_id: source_id.into(),
-            position_ms: request.position_ms.saturating_sub(start),
+            position_ms: clamped.saturating_sub(start),
             mode: request.mode,
             burn_subtitle: request.burn_subtitle,
         };
@@ -463,10 +489,10 @@ impl Client {
                 burned_subtitle: None,
             }
         };
-        result.stream_offset_ms = if request.mode == PlaybackMode::Transcode { request.position_ms } else { start };
-        result.duration_ms = Some(total);
+        result.stream_offset_ms = if request.mode == PlaybackMode::Transcode { clamped } else { start };
+        result.duration_ms = has_duration.then_some(total);
         result.part_end_ms = (version.parts.len() > 1).then_some(start + durations[index]);
-        self.sessions.lock().map_err(|_| invalid())?.insert(
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(
             result.session_id.clone(),
             SessionPart { item: part.item, version: part.version_id, start, duration: durations[index] },
         );
@@ -605,13 +631,10 @@ impl Client {
         let mut selected = false;
         let mut seen = HashSet::new();
         for stream in source["MediaStreams"].as_array().into_iter().flatten().take(128) {
-            let bitmap = matches!(
-                stream["Codec"].as_str().unwrap_or_default(),
-                "pgssub" | "hdmv_pgs_subtitle" | "dvdsub" | "dvbsub" | "vobsub"
-            );
-            if stream["Type"] != "Subtitle"
-                || (!bitmap && stream["IsExternal"].as_bool() != Some(true) && stream["DeliveryMethod"] != "External")
-            {
+            let codec_lower = stream["Codec"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let bitmap = matches!(codec_lower.as_str(), "pgssub" | "hdmv_pgs_subtitle" | "dvdsub" | "dvbsub" | "vobsub");
+            let is_external = stream["IsExternal"].as_bool() == Some(true) || stream["DeliveryMethod"] == "External";
+            if stream["Type"] != "Subtitle" || !is_external {
                 continue;
             }
             let Some(index) = stream["Index"].as_i64().filter(|index| *index >= 0 && *index <= i32::MAX as i64) else { continue };
@@ -683,7 +706,7 @@ impl Client {
         }
         let response = response(self.http.get(url).headers(headers(&self.device, Some(&self.token))?).send())?;
         let mut bytes = vec![];
-        response.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
+        response.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| ProviderError::Offline)?;
         if bytes.len() > 4 * 1024 * 1024 || bytes.contains(&0) {
             return Err(invalid());
         }
@@ -706,16 +729,12 @@ impl Client {
     }
     /// Forget a resolved source that never reached playback, without reporting it watched.
     pub fn forget_session(&self, session: &str) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.remove(session);
-        }
-        if let Ok(mut started) = self.started.lock() {
-            started.remove(session);
-        }
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+        self.started.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
     }
     pub fn timeline(&self, progress: PlaybackProgress) -> Result<()> {
         self.validate(&progress.item)?;
-        let part = self.sessions.lock().map_err(|_| invalid())?.get(&progress.session_id).cloned();
+        let part = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&progress.session_id).cloned();
         let mut progress = progress;
         if let Some(part) = part {
             progress.item = part.item;
@@ -724,7 +743,7 @@ impl Client {
         }
         let body = json!({"ItemId":progress.item.id,"MediaSourceId":progress.version_id,"PlaySessionId":progress.session_id,
             "PositionTicks":progress.position_ms.saturating_mul(10_000),"IsPaused":matches!(progress.state,PlaybackState::Paused),"CanSeek":true,"PlayMethod":if progress.mode==PlaybackMode::Transcode{"Transcode"}else{"DirectPlay"}});
-        let started = self.started.lock().map_err(|_| invalid())?.contains(&progress.session_id);
+        let started = self.started.lock().unwrap_or_else(|e| e.into_inner()).contains(&progress.session_id);
         if !started && !matches!(progress.state, PlaybackState::Stopped) {
             response(
                 self.http
@@ -733,18 +752,16 @@ impl Client {
                     .json(&body)
                     .send(),
             )?;
-            self.started.lock().map_err(|_| invalid())?.insert(progress.session_id.clone());
+            self.started.lock().unwrap_or_else(|e| e.into_inner()).insert(progress.session_id.clone());
         }
         let path = if matches!(progress.state, PlaybackState::Stopped) {
+            self.started.lock().unwrap_or_else(|e| e.into_inner()).remove(&progress.session_id);
+            self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&progress.session_id);
             "Sessions/Playing/Stopped"
         } else {
             "Sessions/Playing/Progress"
         };
         response(self.http.post(self.url(path)?).headers(headers(&self.device, Some(&self.token))?).json(&body).send())?;
-        if matches!(progress.state, PlaybackState::Stopped) {
-            self.started.lock().map_err(|_| invalid())?.remove(&progress.session_id);
-            self.sessions.lock().map_err(|_| invalid())?.remove(&progress.session_id);
-        }
         Ok(())
     }
     pub fn apply_watch(&self, item: &ItemId, state: &WatchState) -> Result<MediaItem> {
@@ -758,17 +775,17 @@ impl Client {
                 .iter()
                 .enumerate()
                 .map(|(index, part)| {
-                    let key = part.split_once('/').map(|(id, _)| id).unwrap_or(&item.id);
+                    let (key, source_id) = part.split_once('/').unwrap_or((item.id.as_str(), version.id.as_str()));
                     let duration = version.part_durations_ms.get(index).copied().or(current.duration_ms).unwrap_or(u64::MAX);
-                    (key.to_owned(), duration)
+                    (key.to_owned(), source_id.to_owned(), duration)
                 })
                 .collect()
         } else {
-            vec![(item.id.clone(), current.duration_ms.unwrap_or(u64::MAX))]
+            vec![(item.id.clone(), String::new(), current.duration_ms.unwrap_or(u64::MAX))]
         };
-        for (key, duration) in parts {
+        for (key, source_id, duration) in parts {
             let watched = state.watched || remaining >= duration;
-            let position = if watched { 0 } else { remaining.min(duration) };
+            let position = if watched && state.position_ms == 0 { 0 } else { remaining.min(duration) };
             remaining = remaining.saturating_sub(duration);
             let update = response(
                 self.http
@@ -790,10 +807,10 @@ impl Client {
                             .query(&[("userId", self.user.as_str())])
                             .send(),
                     )?;
-                    if !watched && position > 0 {
+                    if position > 0 {
                         self.timeline(PlaybackProgress {
                             item: ItemId { server: self.server.clone(), id: key },
-                            version_id: version.map(|v| v.id.clone()).unwrap_or_default(),
+                            version_id: source_id,
                             session_id: uuid::Uuid::new_v4().to_string(),
                             mode: PlaybackMode::Direct,
                             state: PlaybackState::Stopped,
@@ -828,7 +845,7 @@ impl Client {
             return Err(invalid());
         }
         let mut bytes = vec![];
-        response.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
+        response.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| ProviderError::Offline)?;
         if bytes.len() > 8 * 1024 * 1024 {
             return Err(invalid());
         }
@@ -873,6 +890,7 @@ pub fn parse_item(value: &Value, server: &ServerId, library: &str) -> Option<Med
         value[name].as_str().and_then(|value| id(value).ok()).map(|id| ItemId { server: server.clone(), id: id.into() })
     };
     let ticks = |value: &Value| value.as_u64().map(|ticks| ticks / 10_000);
+    let title = value["Name"].as_str()?;
     let versions = value["MediaSources"]
         .as_array()
         .into_iter()
@@ -882,11 +900,23 @@ pub fn parse_item(value: &Value, server: &ServerId, library: &str) -> Option<Med
             if source_id.is_empty() || source_id.len() > 256 || source_id.chars().any(char::is_control) {
                 return None;
             }
+            let path_stem = source["Path"]
+                .as_str()
+                .and_then(|p| p.rsplit(['/', '\\']).next())
+                .and_then(|f| f.rsplit_once('.').map(|(s, _)| s).or(Some(f)));
+            let edition = source["Name"]
+                .as_str()
+                .filter(|name| {
+                    !name.is_empty()
+                        && !name.eq_ignore_ascii_case(title)
+                        && path_stem.is_none_or(|stem| !name.eq_ignore_ascii_case(stem))
+                })
+                .map(String::from);
             let video =
                 source["MediaStreams"].as_array().and_then(|streams| streams.iter().find(|stream| stream["Type"] == "Video"));
             Some(MediaVersion {
                 id: source_id.clone(),
-                edition: source["Name"].as_str().filter(|name| !name.is_empty()).map(String::from),
+                edition,
                 parts: if value["PartCount"].as_u64().unwrap_or(1) > 1 {
                     vec![format!("{key}/{source_id}"); value["PartCount"].as_u64().unwrap_or(1).min(64) as usize]
                 } else {

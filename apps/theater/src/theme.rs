@@ -11,7 +11,7 @@ pub fn install() {
         window_class: "theater-window",
         base_skip: &[".tag"],
         css: nyx_playback::controls::stylesheet(include_str!("style.css")),
-        no_glow_css: "\n.osd-controls { box-shadow: 0 4px 16px alpha(@theme_shadow, 0.5); }\n",
+        no_glow_css: "",
         extra_colors: Some(video_colors),
         prefs: || {
             let p = prefs::get();

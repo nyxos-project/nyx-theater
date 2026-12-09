@@ -66,6 +66,22 @@ pub struct RelatedTitle {
     pub series: bool,
     pub character: String,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerKind {
+    Intro,
+    Credits,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+pub struct Marker {
+    pub kind: Option<MarkerKind>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Metadata {
@@ -92,13 +108,14 @@ pub struct Metadata {
     pub recommendations: Vec<RelatedTitle>,
     pub trailers: Vec<String>,
     pub provider_trailers: Vec<crate::MediaItem>,
+    pub markers: Vec<Marker>,
 }
 impl Metadata {
     /// Preserve server descriptions; supplement sparse fields and refresh sourced ratings.
     pub fn supplement(&mut self, other: &Self) {
         macro_rules! empty { ($($f:ident),*) => { $(if self.$f.is_empty() { self.$f = other.$f.clone(); })* }; }
         macro_rules! absent { ($($f:ident),*) => { $(if self.$f.is_none() { self.$f = other.$f.clone(); })* }; }
-        empty!(tagline, genres, countries, studios, credits, networks, collections, recommendations, trailers, provider_trailers);
+        empty!(tagline, genres, countries, studios, credits, networks, collections, recommendations, trailers, provider_trailers, markers);
         absent!(
             release_date,
             certification,

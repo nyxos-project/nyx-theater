@@ -18,12 +18,61 @@ use std::{
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 /// How long artwork stays decoded after it goes off screen.
 const RELEASE_AFTER_SECS: u32 = 30;
+struct DecodedImage {
+    pixels: glib::Bytes,
+    width: i32,
+    height: i32,
+    stride: i32,
+    has_alpha: bool,
+}
+
+impl DecodedImage {
+    fn from_pixbuf(pixbuf: &gtk::gdk_pixbuf::Pixbuf) -> Option<Arc<Self>> {
+        let pixels = pixbuf.pixel_bytes()?;
+        Some(Arc::new(Self {
+            pixels,
+            width: pixbuf.width(),
+            height: pixbuf.height(),
+            stride: pixbuf.rowstride(),
+            has_alpha: pixbuf.has_alpha(),
+        }))
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Arc<Self>> {
+        let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+        loader.write(bytes).ok()?;
+        loader.close().ok()?;
+        let pixbuf = loader.pixbuf()?;
+        Self::from_pixbuf(&pixbuf)
+    }
+
+    fn texture(&self) -> gdk::MemoryTexture {
+        let format = if self.has_alpha { gdk::MemoryFormat::R8g8b8a8 } else { gdk::MemoryFormat::R8g8b8 };
+        gdk::MemoryTexture::new(self.width, self.height, format, &self.pixels, self.stride as usize)
+    }
+}
+
 struct Reply {
-    tx: async_channel::Sender<Option<Arc<Vec<u8>>>>,
+    tx: async_channel::Sender<Option<Arc<DecodedImage>>>,
     active: Arc<AtomicBool>,
 }
 static PENDING: OnceLock<Mutex<HashMap<PathBuf, Vec<Reply>>>> = OnceLock::new();
 thread_local! { static LOADERS: RefCell<Vec<Weak<dyn Fn()>>> = const { RefCell::new(Vec::new()) }; }
+pub fn reset() {
+    CANCELLED.store(false, Ordering::Relaxed);
+}
+pub fn cached_file_url(server: &ServerId, key: &str, width: u32, height: u32) -> Option<String> {
+    let p = path(&Job {
+        client: None,
+        server: server.clone(),
+        key: key.to_string(),
+        fallback: Vec::new(),
+        width,
+        height,
+        group: None,
+    });
+    p.exists().then(|| format!("file://{}", p.to_string_lossy()))
+}
 pub fn cancel() {
     CANCELLED.store(true, Ordering::Relaxed);
     if let Some(pending) = PENDING.get() {
@@ -79,7 +128,7 @@ fn network_workers() -> &'static async_channel::Sender<Job> {
                     let wanted = PENDING.get().and_then(|pending| pending.lock().ok()).is_some_and(|pending| {
                         pending.get(&path).is_some_and(|replies| replies.iter().any(|r| r.active.load(Ordering::Relaxed)))
                     });
-                    let result = if wanted && !CANCELLED.load(Ordering::Relaxed) { get(&job).map(Arc::new) } else { None };
+                    let result = if wanted && !CANCELLED.load(Ordering::Relaxed) { get(&job) } else { None };
                     finish(&job, result);
                 }
             });
@@ -87,7 +136,7 @@ fn network_workers() -> &'static async_channel::Sender<Job> {
         tx
     })
 }
-fn finish(job: &Job, result: Option<Arc<Vec<u8>>>) {
+fn finish(job: &Job, result: Option<Arc<DecodedImage>>) {
     let replies = PENDING
         .get()
         .and_then(|pending| pending.lock().ok())
@@ -134,7 +183,7 @@ fn workers() -> &'static async_channel::Sender<Job> {
                         continue;
                     }
                     if let Some(bytes) = cached(&job) {
-                        finish(&job, Some(Arc::new(bytes)));
+                        finish(&job, DecodedImage::from_bytes(&bytes));
                     } else {
                         enqueue_network(job);
                     }
@@ -161,9 +210,9 @@ fn path(job: &Job) -> PathBuf {
     // JPEG unless the picture has transparency (PNG); the format is read from the data.
     nyx_core::paths::cache_dir().join("artwork").join(format!("{hash:x}.img"))
 }
-fn get(job: &Job) -> Option<Vec<u8>> {
+fn get(job: &Job) -> Option<Arc<DecodedImage>> {
     if let Some(group) = &job.group {
-        return group_image(job, group);
+        return group_image(job, group).and_then(|bytes| DecodedImage::from_bytes(&bytes));
     }
     std::iter::once(&job.key).chain(job.fallback.iter()).find_map(|key| {
         let mut candidate = job.clone();
@@ -171,15 +220,23 @@ fn get(job: &Job) -> Option<Vec<u8>> {
         get_one(&candidate)
     })
 }
-fn get_one(job: &Job) -> Option<Vec<u8>> {
+fn get_one(job: &Job) -> Option<Arc<DecodedImage>> {
+    let (bytes, decoded) = get_one_raw(job)?;
+    decoded.or_else(|| DecodedImage::from_bytes(&bytes))
+}
+fn get_one_raw(job: &Job) -> Option<(Vec<u8>, Option<Arc<DecodedImage>>)> {
     let path = path(job);
     if let Ok(bytes) = std::fs::read(&path) {
         if let Ok(file) = std::fs::File::open(&path) {
             let _ = file.set_modified(SystemTime::now());
         }
-        return Some(bytes);
+        return Some((bytes, None));
     }
-    let raw = job.client.as_ref()?.artwork(&job.key, job.width, job.height).ok()?;
+    let raw = if job.server.provider == ProviderKind::Seerr {
+        nyx_seerr::Client::artwork(&job.key, job.width, job.height).ok()?
+    } else {
+        job.client.as_ref()?.artwork(&job.key, job.width, job.height).ok()?
+    };
     let loader = gtk::gdk_pixbuf::PixbufLoader::new();
     let (width, height) = (job.width as i32, job.height as i32);
     loader.connect_size_prepared(move |loader, w, h| {
@@ -191,6 +248,7 @@ fn get_one(job: &Job) -> Option<Vec<u8>> {
     loader.write(&raw).ok()?;
     loader.close().ok()?;
     let pixbuf = loader.pixbuf()?;
+    let decoded = DecodedImage::from_pixbuf(&pixbuf)?;
     let bytes = if pixbuf.has_alpha() {
         pixbuf.save_to_bufferv("png", &[]).ok()?
     } else {
@@ -200,16 +258,6 @@ fn get_one(job: &Job) -> Option<Vec<u8>> {
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&temp, &bytes).ok()?;
     std::fs::rename(&temp, &path).ok()?;
-    if let Ok(cache) = nyx_media_cache::Cache::open(&nyx_core::paths::cache_dir().join("library.sqlite3")) {
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-        let _ = cache.index_artwork(
-            &job.server,
-            &format!("{}/{}/{}", job.key, job.width, job.height),
-            &path,
-            bytes.len() as u64,
-            now,
-        );
-    }
     static LAST_TRIM: OnceLock<Mutex<Instant>> = OnceLock::new();
     if let Ok(mut last) = LAST_TRIM.get_or_init(|| Mutex::new(Instant::now() - std::time::Duration::from_secs(60))).try_lock()
         && last.elapsed().as_secs() >= 60
@@ -217,7 +265,7 @@ fn get_one(job: &Job) -> Option<Vec<u8>> {
         *last = Instant::now();
         trim();
     }
-    Some(bytes)
+    Some((bytes, Some(decoded)))
 }
 fn trim() {
     let dir = nyx_core::paths::cache_dir().join("artwork");
@@ -251,7 +299,12 @@ pub fn load(art: &Artwork, server: &ServerId, key: Option<&str>, width: u32, hei
 }
 pub fn load_poster(art: &Artwork, item: &MediaItem, width: u32, height: u32) {
     if item.kind == MediaKind::Collection {
-        load_group(art, &item.title, Some(item.id.clone()), false, item.poster.clone(), &[], width, height);
+        if crate::smart::is_smart_collection(&item.id) {
+            let members = crate::smart::smart_collection_preview_members(&item.id);
+            load_group_named(art, &item.id.id, &item.title, Some(item.id.clone()), false, None, &members, width, height);
+        } else {
+            load_group(art, &item.title, Some(item.id.clone()), false, item.poster.clone(), &[], width, height);
+        }
     } else {
         load_keys(art, &item.id.server, nyx_media_model::tv::posters(item), width, height);
     }
@@ -398,21 +451,26 @@ fn load_spec(art: &Artwork, server: &ServerId, mut keys: Vec<String>, width: u32
             height,
             group: active_group,
         };
-        let offline = job.client.is_none() && job.group.as_ref().is_none_or(|g| g.members.iter().all(|m| m.client.is_none()));
+        let offline = server.provider != ProviderKind::Seerr
+            && job.client.is_none()
+            && job.group.as_ref().is_none_or(|g| g.members.iter().all(|m| m.client.is_none()));
         let retry_servers = std::iter::once(server.clone())
             .chain(job.group.iter().flat_map(|g| g.members.iter().map(|m| m.server.clone())))
             .collect::<Vec<_>>();
         let path = path(&job);
         let first = {
             let mut pending = PENDING.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+            if CANCELLED.load(Ordering::Relaxed) {
+                return;
+            }
             let first = !pending.contains_key(&path);
             pending.entry(path.clone()).or_default().push(Reply { tx, active: flag.clone() });
             first
         };
         let (active, picture, placeholder) = (active.clone(), picture.downgrade(), placeholder.downgrade());
         glib::spawn_future_local(async move {
-            if first && workers().send(job).await.is_err() {
-                PENDING.get().unwrap().lock().unwrap().remove(&path);
+            if first && workers().send(job.clone()).await.is_err() {
+                finish(&job, None);
             }
             let received = rx.recv().await;
             if CANCELLED.load(Ordering::Relaxed) || !flag.load(Ordering::Relaxed) {
@@ -420,12 +478,11 @@ fn load_spec(art: &Artwork, server: &ServerId, mut keys: Vec<String>, width: u32
             }
             active.borrow_mut().take();
             let (Some(picture), Some(placeholder)) = (picture.upgrade(), placeholder.upgrade()) else { return };
-            if let Ok(Some(bytes)) = received {
-                if let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from_owned((*bytes).clone())) {
-                    picture.set_paintable(Some(&texture));
-                    picture.set_visible(true);
-                    placeholder.set_visible(false);
-                }
+            if let Ok(Some(decoded)) = received {
+                let texture = decoded.texture();
+                picture.set_paintable(Some(&texture));
+                picture.set_visible(true);
+                placeholder.set_visible(false);
             } else if offline && retry_servers.iter().any(|server| crate::servers::client(server).is_some()) {
                 // A connection may become ready while the offline cache read is queued.
                 retry_visible();
@@ -453,7 +510,7 @@ fn group_image(job: &Job, group: &Group) -> Option<Vec<u8>> {
         native.group = None;
         native.key = cover.clone();
         native.fallback.clear();
-        if let Some(bytes) = get_one(&native) {
+        if let Some((bytes, _)) = get_one_raw(&native) {
             write_group(job, &bytes);
             return Some(bytes);
         }
@@ -486,7 +543,13 @@ fn group_image(job: &Job, group: &Group) -> Option<Vec<u8>> {
         .iter()
         .take(4)
         .filter_map(|member| {
-            let bytes = get(member)?;
+            let bytes = if let Ok(bytes) = std::fs::read(path(member)) {
+                bytes
+            } else if member.server.provider == ProviderKind::Seerr {
+                nyx_seerr::Client::artwork(&member.key, member.width, member.height).ok()?
+            } else {
+                member.client.as_ref()?.artwork(&member.key, member.width, member.height).ok()?
+            };
             let loader = gtk::gdk_pixbuf::PixbufLoader::new();
             loader.write(&bytes).ok()?;
             loader.close().ok()?;

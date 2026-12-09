@@ -289,10 +289,10 @@ impl Worker {
         if state.stopped {
             return;
         }
-        if let Some(old) = state.request.as_mut() {
-            if request.items.is_none() {
-                request.items = old.items.take();
-            }
+        if let Some(old) = state.request.as_mut()
+            && request.items.is_none()
+        {
+            request.items = old.items.take();
             let mut watch = std::mem::take(&mut old.watch);
             watch.append(&mut request.watch);
             request.watch = watch;
@@ -535,7 +535,47 @@ impl Index {
                     }
                 })
                 .collect();
-            crate::browse::sort(&mut view.items, &request.browse);
+            if request.page == "collections" {
+                let library_items: Vec<_> = self
+                    .groups
+                    .iter()
+                    .filter_map(|g| g.sources.iter().find(|i| !matches!(i.kind, MediaKind::Collection)).cloned())
+                    .collect();
+                let p = crate::prefs::get();
+                let generated = crate::smart::generate_collections(&library_items, &p);
+                for (col, _) in generated {
+                    let key = crate::smart::collection_title_key(&col.title);
+                    view.items.retain(|existing| {
+                        crate::smart::is_smart_collection(&existing.id)
+                            || crate::smart::collection_title_key(&existing.title) != key
+                    });
+                    if !request.query.is_empty() && !col.title.to_lowercase().contains(&request.query) {
+                        continue;
+                    }
+                    if !view.items.iter().any(|existing| existing.id == col.id) {
+                        view.items.push(col);
+                    }
+                }
+                view.items.retain(|item| crate::smart::matches_collection_category(item, &request.filter));
+            }
+            if request.page == "search" && request.browse.sort == "relevance" && !request.query.is_empty() {
+                let q = &request.query;
+                view.items.sort_by_cached_key(|i| {
+                    let lower = i.title.to_lowercase();
+                    let rank = if lower == *q {
+                        0
+                    } else if lower.starts_with(q) {
+                        1
+                    } else if lower.contains(q) {
+                        2
+                    } else {
+                        3
+                    };
+                    (rank, crate::browse::title_sort_key(&i.title))
+                });
+            } else {
+                crate::browse::sort(&mut view.items, &request.browse);
+            }
         }
         view
     }

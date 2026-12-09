@@ -28,7 +28,10 @@ pub fn parse(v: &Value) -> Metadata {
             .into_iter()
             .flatten()
             .filter_map(|v| text(&v["Url"]))
-            .filter(|s| s.starts_with("https://"))
+            .filter(|s| {
+                url::Url::parse(s)
+                    .is_ok_and(|u| u.scheme() == "https" && u.username().is_empty() && u.password().is_none())
+            })
             .collect(),
         ..Default::default()
     };
@@ -50,7 +53,7 @@ pub fn parse(v: &Value) -> Metadata {
             };
             let photo = if p["PrimaryImageTag"].as_str().is_some() {
                 text(&p["Id"])
-                    .filter(|id| id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+                    .filter(|id| uuid::Uuid::parse_str(id).is_ok())
                     .map(|id| format!("Items/{id}/Images/Primary"))
             } else {
                 None
@@ -70,7 +73,12 @@ pub fn technical(source: &Value) -> Technical {
     let mut t = Technical::default();
     for s in source["MediaStreams"].as_array().into_iter().flatten() {
         match s["Type"].as_str() {
-            Some("Video") => t.hdr = text(&s["VideoRangeType"]).or_else(|| text(&s["VideoRange"])),
+            Some("Video") => {
+                let codec = s["Codec"].as_str().unwrap_or_default();
+                if t.hdr.is_none() && !matches!(codec, "mjpeg" | "png" | "gif") {
+                    t.hdr = text(&s["VideoRangeType"]).or_else(|| text(&s["VideoRange"]));
+                }
+            }
             Some("Audio") => {
                 if let Some(c) = text(&s["Codec"]) {
                     t.audio_codecs.push(c);
@@ -87,6 +95,8 @@ pub fn technical(source: &Value) -> Technical {
             _ => {}
         }
     }
+    t.audio_codecs.sort();
+    t.audio_codecs.dedup();
     t.audio_languages.sort();
     t.audio_languages.dedup();
     t.subtitle_languages.sort();

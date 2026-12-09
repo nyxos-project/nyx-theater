@@ -1,6 +1,7 @@
 //! Typed library queries shared by the native panel, saved views and worker index.
 use nyx_media_model::*;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::cmp::Ordering;
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -44,34 +45,90 @@ pub struct SavedView {
     pub page: String,
     pub state: State,
 }
+pub fn title_sort_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let clean: String = trimmed.chars().skip_while(|c| !c.is_alphanumeric()).collect();
+    let lower = clean.to_lowercase();
+    let stripped = if lower.starts_with("the ") {
+        &clean["the ".len()..]
+    } else if lower.starts_with("an ") {
+        &clean["an ".len()..]
+    } else if lower.starts_with("a ") {
+        &clean["a ".len()..]
+    } else {
+        clean.as_str()
+    };
+    let key: String = stripped.trim_start().chars().skip_while(|c| !c.is_alphanumeric()).collect();
+    if key.is_empty() {
+        trimmed.to_lowercase()
+    } else {
+        key.to_lowercase()
+    }
+}
+
+pub fn alpha_bucket(raw: &str) -> char {
+    match title_sort_key(raw).chars().next().map(|c| c.to_ascii_uppercase()) {
+        Some(c) if c.is_ascii_alphabetic() => c,
+        _ => '#',
+    }
+}
+
+pub fn default_descending(sort: &str) -> bool {
+    !matches!(sort, "" | "title" | "relevance" | "shuffle")
+}
+
 pub fn sorts(tv: bool) -> Vec<(String, String)> {
-    let mut v = crate::widgets::opts(&[
+    sorts_for(if tv { "tv" } else { "movies" })
+}
+
+pub fn sorts_for(page: &str) -> Vec<(String, String)> {
+    let p = crate::prefs::get();
+    sorts_for_with_flags(page, p.tmdb_enabled, p.mdblist_enabled)
+}
+
+fn sorts_for_with_flags(page: &str, tmdb_enabled: bool, mdblist_enabled: bool) -> Vec<(String, String)> {
+    if page == "collections" {
+        return crate::widgets::opts(&[("title", "Title"), ("count", "Most titles"), ("newest", "Date added")]);
+    }
+    if page == "search" {
+        return crate::widgets::opts(&[
+            ("relevance", "Relevance"),
+            ("title", "Title"),
+            ("year", "Year"),
+            ("newest", "Date added"),
+            ("imdb", "IMDb rating"),
+        ]);
+    }
+    let tv = page == "tv";
+    let mut rows: Vec<(&str, &str)> = vec![
         ("title", "Title"),
         ("newest", "Date added"),
         ("release", "Release date"),
         ("year", "Year"),
-        ("runtime", "Runtime"),
-        ("watched", "Last watched"),
-        ("plays", "Play count"),
-        ("personal", "Your rating"),
         ("imdb", "IMDb rating"),
-        ("tmdb", "TMDB rating"),
-        ("rt_critic", "Rotten Tomatoes · critics"),
-        ("rt_audience", "Rotten Tomatoes · audience"),
-        ("metacritic", "Metacritic"),
-        ("critic", "Server critic rating"),
-        ("audience", "Server audience rating"),
-        ("resolution", "Resolution"),
-        ("shuffle", "Shuffle"),
-    ]);
-    if tv {
-        v.extend(crate::widgets::opts(&[
-            ("episode_added", "Latest episode added"),
-            ("seasons", "Season count"),
-            ("unwatched", "Unwatched episode count"),
-        ]));
+        ("personal", "Your rating"),
+        ("critic", "Critic rating"),
+        ("audience", "Audience rating"),
+    ];
+    if tmdb_enabled || mdblist_enabled {
+        rows.push(("tmdb", "TMDB rating"));
     }
-    v
+    if mdblist_enabled {
+        rows.push(("rt_critic", "Rotten Tomatoes · critics"));
+        rows.push(("rt_audience", "Rotten Tomatoes · audience"));
+        rows.push(("metacritic", "Metacritic"));
+    }
+    if tv {
+        rows.push(("episode_added", "Latest episode added"));
+        rows.push(("unwatched", "Unwatched episodes"));
+        rows.push(("seasons", "Season count"));
+    } else {
+        rows.push(("runtime", "Runtime"));
+        rows.push(("resolution", "Resolution"));
+    }
+    rows.push(("watched", "Last watched"));
+    rows.push(("plays", "Play count"));
+    crate::widgets::opts(&rows)
 }
 fn any(values: &[String], candidate: &str) -> bool {
     values.is_empty() || values.iter().any(|v| v.eq_ignore_ascii_case(candidate))
@@ -141,17 +198,16 @@ pub fn matches(i: &MediaItem, f: &Filter, online: &[ServerId]) -> bool {
         return true;
     }
     i.versions.iter().any(|v| {
-        let quality = v.height.map(|h| {
-            if h >= 2000 {
-                "4K"
-            } else if h >= 1000 {
-                "1080p"
-            } else if h >= 700 {
-                "720p"
-            } else {
-                "SD"
-            }
-        });
+        let quality = match (v.width, v.height) {
+            (Some(w), _) if w >= 3800 => Some("4K"),
+            (_, Some(h)) if h >= 2000 => Some("4K"),
+            (Some(w), _) if w >= 1900 => Some("1080p"),
+            (_, Some(h)) if h >= 1000 => Some("1080p"),
+            (Some(w), _) if w >= 1200 => Some("720p"),
+            (_, Some(h)) if h >= 700 => Some("720p"),
+            (Some(_), _) | (_, Some(_)) => Some("SD"),
+            (None, None) => None,
+        };
         let hdr = v.technical.hdr.as_deref().map(|s| {
             let s = s.to_lowercase();
             if s.contains("dovi") || s.contains("dolby") {
@@ -169,6 +225,7 @@ pub fn matches(i: &MediaItem, f: &Filter, online: &[ServerId]) -> bool {
             && any(&f.editions, v.edition.as_deref().unwrap_or("Original"))
     })
 }
+#[cfg(test)]
 fn optional<T: Ord>(a: Option<T>, b: Option<T>, descending: bool) -> Ordering {
     match (a, b) {
         (Some(a), Some(b)) => {
@@ -184,7 +241,9 @@ fn optional<T: Ord>(a: Option<T>, b: Option<T>, descending: bool) -> Ordering {
     }
 }
 pub fn sort(items: &mut [MediaItem], s: &State) {
-    use std::hash::{Hash, Hasher};
+    if s.sort == "relevance" {
+        return;
+    }
     let key = |i: &MediaItem| -> Option<i64> {
         match s.sort.as_str() {
             "newest" => i.added_at,
@@ -203,30 +262,31 @@ pub fn sort(items: &mut [MediaItem], s: &State) {
             "episode_added" => i.metadata.latest_episode_added,
             "seasons" => i.metadata.season_count.map(|n| n as i64),
             "unwatched" => i.metadata.unwatched_episodes.map(|n| n as i64),
-            "shuffle" => {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                i.id.hash(&mut h);
-                s.shuffle.hash(&mut h);
-                Some((h.finish() >> 1) as i64)
-            }
+            "count" => i.metadata.episode_count.map(|n| n as i64),
+            "shuffle" => None,
             source => rating(i, source).map(|r| r.normalized() as i64),
         }
     };
-    items.sort_by_cached_key(|i| (i.title.to_lowercase(), serde_json::to_string(&i.id).unwrap_or_default()));
-    if s.sort.is_empty() || s.sort == "title" {
+    items.sort_by_cached_key(|i| {
+        (title_sort_key(&i.title), i.title.to_lowercase(), serde_json::to_string(&i.id).unwrap_or_default())
+    });
+    if s.sort.is_empty() || s.sort == "title" || s.sort == "shuffle" {
         if s.descending {
             items.reverse();
         }
         return;
     }
-    items.sort_by(|a, b| {
-        if s.sort.is_empty() || s.sort == "title" {
-            let cmp = a.title.to_lowercase().cmp(&b.title.to_lowercase());
-            if s.descending { cmp.reverse() } else { cmp }
-        } else {
-            optional(key(a), key(b), s.descending)
-        }
-    });
+    if s.descending {
+        items.sort_by_cached_key(|i| {
+            let k = key(i);
+            (k.is_none(), k.map(std::cmp::Reverse), title_sort_key(&i.title))
+        });
+    } else {
+        items.sort_by_cached_key(|i| {
+            let k = key(i);
+            (k.is_none(), k, title_sort_key(&i.title))
+        });
+    }
 }
 pub fn aggregate_tv(items: &mut [MediaItem]) {
     use std::collections::{HashMap, HashSet};
@@ -457,5 +517,31 @@ mod tv_rating_sort_tests {
         state.descending = false;
         sort(&mut shows, &state);
         assert_eq!(shows.iter().map(|i| i.id.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn title_sort_ignores_articles_and_sorts_for_page_scope() {
+        assert_eq!(title_sort_key("The Matrix"), "matrix");
+        assert_eq!(title_sort_key("A Quiet Place"), "quiet place");
+        assert_eq!(title_sort_key("An American Werewolf"), "american werewolf");
+        assert_eq!(alpha_bucket("The Matrix"), 'M');
+        assert_eq!(alpha_bucket("2001: A Space Odyssey"), '#');
+
+        assert!(!default_descending("title"));
+        assert!(!default_descending("relevance"));
+        assert!(default_descending("newest"));
+        assert!(default_descending("imdb"));
+
+        let col: Vec<_> = sorts_for_with_flags("collections", false, false).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(col, ["title", "count", "newest"]);
+
+        let tv: Vec<_> = sorts_for_with_flags("tv", false, false).into_iter().map(|(k, _)| k).collect();
+        assert!(!tv.contains(&"resolution".to_string()));
+        assert!(!tv.contains(&"runtime".to_string()));
+        assert!(!tv.contains(&"tmdb".to_string()));
+        assert!(tv.contains(&"unwatched".to_string()));
+
+        let search: Vec<_> = sorts_for_with_flags("search", true, true).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(search[0], "relevance");
     }
 }

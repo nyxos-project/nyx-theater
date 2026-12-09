@@ -14,9 +14,6 @@ pub const SLACK: i64 = 600;
 /// The least time between catalog rebuilds while a sync's batches arrive.
 pub const BATCH_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// A library brought up to date: its titles, and the server's counts.
-pub type Synced = (Vec<MediaItem>, Vec<u64>);
-
 #[derive(Debug, PartialEq)]
 pub enum Plan {
     Full,
@@ -27,44 +24,39 @@ pub enum Plan {
 /// How to sync a library with `kinds` counted kinds, given what the last sync left.
 pub fn plan(marks: Option<&SyncMarks>, kinds: usize, now: i64, full: bool) -> Plan {
     match marks {
-        Some(m) if !full && m.counts.len() == kinds && m.synced_at <= now && now - m.full_at < FULL_EVERY => {
-            Plan::Since(m.synced_at - SLACK)
+        Some(m)
+            if !full
+                && m.counts.len() == kinds
+                && m.synced_at <= now
+                && m.full_at <= now
+                && now - m.full_at < FULL_EVERY =>
+        {
+            Plan::Since(m.synced_at.saturating_sub(SLACK).max(0))
         }
         _ => Plan::Full,
     }
 }
 
-/// `cached` with `changed` laid over it by id (the last change of a title wins; new
-/// titles go at the end), and how many titles of each kind are new. `kind_of` gives a
-/// title's kind index; titles without one are kept but not counted.
-pub fn apply(
-    mut cached: Vec<MediaItem>,
-    changed: Vec<MediaItem>,
-    kinds: usize,
-    kind_of: impl Fn(&MediaItem) -> Option<usize>,
-) -> (Vec<MediaItem>, Vec<u64>) {
-    let mut at: HashMap<ItemId, usize> = cached.iter().enumerate().map(|(i, item)| (item.id.clone(), i)).collect();
-    let known = cached.len();
-    let mut added = vec![0; kinds];
-    for item in changed {
-        match at.get(&item.id) {
-            Some(&i) => cached[i] = item,
-            None => {
-                if let Some(k) = kind_of(&item).filter(|k| *k < kinds) {
-                    added[k] += 1;
-                }
-                at.insert(item.id.clone(), cached.len());
-                cached.push(item);
-            }
+/// Keep the last occurrence of each item when multiple change feeds return the same id.
+pub fn dedup_changed(items: Vec<MediaItem>) -> Vec<MediaItem> {
+    let mut index: HashMap<ItemId, usize> = HashMap::with_capacity(items.len());
+    let mut out: Vec<MediaItem> = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(&pos) = index.get(&item.id) {
+            out[pos] = item;
+        } else {
+            index.insert(item.id.clone(), out.len());
+            out.push(item);
         }
     }
-    debug_assert!(cached.len() >= known);
-    (cached, added)
+    out
 }
 
 /// Nothing was removed if every count grew by exactly the titles added.
 pub fn nothing_removed(then: &[u64], now: &[u64], added: &[u64]) -> bool {
-    then.len() == now.len() && now.len() == added.len() && then.iter().zip(added).zip(now).all(|((t, a), n)| t + a == *n)
+    then.len() == now.len()
+        && now.len() == added.len()
+        && then.iter().zip(added).zip(now).all(|((t, a), n)| t.checked_add(*a) == Some(*n))
 }
 
 pub fn now_secs() -> i64 {
@@ -113,28 +105,17 @@ mod tests {
     }
 
     #[test]
-    fn lays_changes_over_the_snapshot_and_counts_new_titles() {
-        let cached = vec![item("1", MediaKind::Series, "Show"), item("2", MediaKind::Episode, "Pilot")];
+    fn dedups_changed_items_keeping_last() {
         let changed = vec![
-            item("2", MediaKind::Episode, "Pilot (renamed)"),
+            item("2", MediaKind::Episode, "Pilot"),
             item("3", MediaKind::Episode, "Second"),
-            // Seen twice: changed metadata and newly watched.
             item("3", MediaKind::Episode, "Second, watched"),
-            item("9", MediaKind::Collection, "Box"),
         ];
-        let kind_of = |i: &MediaItem| match i.kind {
-            MediaKind::Series => Some(0),
-            MediaKind::Season => Some(1),
-            MediaKind::Episode => Some(2),
-            _ => None,
-        };
-        let (items, added) = apply(cached, changed, 3, kind_of);
-        let titles: Vec<_> = items.iter().map(|i| i.title.as_str()).collect();
-        assert_eq!(titles, ["Show", "Pilot (renamed)", "Second, watched", "Box"]);
-        assert_eq!(added, [0, 0, 1]);
-        assert!(nothing_removed(&[1, 0, 1], &[1, 0, 2], &added));
-        // One title went while one came: the server counts one fewer than expected.
-        assert!(!nothing_removed(&[1, 0, 2], &[1, 0, 2], &added));
-        assert!(!nothing_removed(&[1], &[1, 0, 2], &added));
+        let deduped = dedup_changed(changed);
+        let titles: Vec<_> = deduped.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, ["Pilot", "Second, watched"]);
+        assert!(nothing_removed(&[1, 0, 1], &[1, 0, 2], &[0, 0, 1]));
+        assert!(!nothing_removed(&[1, 0, 2], &[1, 0, 2], &[0, 0, 1]));
+        assert!(!nothing_removed(&[1], &[1, 0, 2], &[0, 0, 1]));
     }
 }

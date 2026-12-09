@@ -77,6 +77,7 @@ fn sidebar(lists: &[Playlist]) {
                 server: list.origin.as_ref().map(|id| match id.server.provider {
                     nyx_media_model::ProviderKind::Plex => "Plex",
                     nyx_media_model::ProviderKind::Jellyfin => "Jellyfin",
+                    nyx_media_model::ProviderKind::Seerr => "Seerr",
                 }),
             })
             .collect(),
@@ -144,7 +145,7 @@ fn reload(network: bool) {
     let (send, receive) = async_channel::bounded(2);
     std::thread::spawn(move || {
         let result = (|| {
-            let store = Store::open()?;
+            let mut store = Store::open()?;
             let cached = store.list()?;
             if send.send_blocking(Ok(cached)).is_err() {
                 return Ok(());
@@ -158,6 +159,7 @@ fn reload(network: bool) {
                             return Ok(());
                         }
                         let page = client.playlists(next.as_deref())?;
+                        let mut batch = Vec::with_capacity(page.items.len());
                         for metadata in page.items {
                             let key = format!(
                                 "server:{}",
@@ -170,12 +172,15 @@ fn reload(network: bool) {
                                 entries: vec![],
                                 count: metadata.count,
                                 poster: metadata.poster.clone(),
+                                smart_rule: None,
+                                smart_page: None,
                             });
                             list.poster = metadata.poster;
                             list.title = metadata.title;
                             list.count = metadata.count;
-                            store.save(&list)?;
+                            batch.push(list);
                         }
+                        store.upsert_remote(&batch)?;
                         next = page.next;
                         pages += 1;
                         if next.is_none() {
@@ -266,7 +271,15 @@ fn render() {
     while let Some(child) = body.first_child() {
         body.remove(&child);
     }
-    if let Some(list) = selected.and_then(|id| lists.iter().find(|p| p.id == id).cloned()) {
+    if let Some(mut list) = selected.and_then(|id| lists.iter().find(|p| p.id == id).cloned()) {
+        let is_smart = list.smart_rule.is_some();
+        if is_smart {
+            list.entries = crate::smart::evaluate_smart_playlist(&list)
+                .into_iter()
+                .enumerate()
+                .map(|(i, media)| Entry { id: format!("smart:{i}"), media })
+                .collect();
+        }
         let views = gtk::Stack::new();
         views.set_vexpand(true);
         let selected_view = prefs::get().list_views.get("playlist_contents").copied().unwrap_or(false);
@@ -280,6 +293,9 @@ fn render() {
         title.set_hexpand(true);
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         title_row.append(&title);
+        if is_smart {
+            title_row.append(&widgets::label("Smart", "theater-smart-badge"));
+        }
         let play = nyx_ui::widgets::icon_button("media-playback-start-symbolic", "Play playlist");
         play.add_css_class("suggested-action");
         let entries = list.entries.clone();
@@ -308,12 +324,25 @@ fn render() {
         });
         title_row.append(&toggle);
         header.append(&title_row);
-        let count = list.count.unwrap_or(list.entries.len() as u64);
-        let source = if list.origin.is_some() { "Server playlist · read-only" } else { "Playlist" };
+        let count = if is_smart { list.entries.len() as u64 } else { list.count.unwrap_or(list.entries.len() as u64) };
+        let source = if list.origin.is_some() {
+            "Server playlist · read-only"
+        } else if is_smart {
+            "Smart playlist · auto-updating"
+        } else {
+            "Playlist"
+        };
         header.append(&widgets::label(&format!("{source} · {count} videos"), "dim"));
         body.append(&header);
         if list.entries.is_empty() {
-            body.append(&widgets::label("No playable videos yet. Add movies or episodes from their details.", "dim"));
+            body.append(&widgets::label(
+                if is_smart {
+                    "No items in your connected library currently match this smart playlist."
+                } else {
+                    "No playable videos yet. Add movies or episodes from their details."
+                },
+                "dim",
+            ));
         }
         let list = Rc::new(list);
         let model = gtk::gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -337,6 +366,7 @@ fn render() {
             }
         });
         let view = gtk::ListView::new(Some(gtk::NoSelection::new(Some(model.clone()))), Some(factory));
+        view.add_css_class("theater-media-list");
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vscrollbar_policy(gtk::PolicyType::External)
@@ -376,6 +406,25 @@ fn render() {
         let new = nyx_ui::widgets::icon_button("list-add-symbolic", "New playlist");
         new.connect_clicked(|_| name_dialog(None, None));
         toolbar.append(&new);
+        let presets = gtk::Button::with_label("Add smart presets");
+        presets.add_css_class("flat");
+        presets.connect_clicked(|_| {
+            let Ok(store) = Store::open() else { return };
+            let existing = store.list().unwrap_or_default();
+            let mut added = 0;
+            for p in crate::smart::starter_smart_playlists() {
+                if !existing.iter().any(|e| e.title == p.title) && store.save(&p).is_ok() {
+                    added += 1;
+                }
+            }
+            load_saved();
+            window::status(&if added > 0 {
+                format!("Added {added} smart playlist preset(s)")
+            } else {
+                "Smart presets already added".into()
+            });
+        });
+        toolbar.append(&presets);
         let refresh = nyx_ui::widgets::icon_button("view-refresh-symbolic", "Refresh server playlists");
         refresh.connect_clicked(|_| reload(true));
         toolbar.append(&refresh);
@@ -401,15 +450,23 @@ fn render() {
             let card = nyx_ui::media::PosterCard::new(&art.root, width);
             card.title.set_text(&list.title);
             card.title.set_tooltip_text(Some(&list.title));
-            let source = list
-                .origin
-                .as_ref()
-                .map(|id| match id.server.provider {
-                    nyx_media_model::ProviderKind::Plex => "Plex",
-                    _ => "Jellyfin",
-                })
-                .unwrap_or("Theater");
-            card.meta.set_text(&format!("{source} · {} videos", list.count.unwrap_or(list.entries.len() as u64)));
+            let source = if list.smart_rule.is_some() {
+                "Smart"
+            } else {
+                list.origin
+                    .as_ref()
+                    .map(|id| match id.server.provider {
+                        nyx_media_model::ProviderKind::Plex => "Plex",
+                        _ => "Jellyfin",
+                    })
+                    .unwrap_or("Theater")
+            };
+            let count = if list.smart_rule.is_some() {
+                crate::smart::evaluate_smart_playlist(list).len() as u64
+            } else {
+                list.count.unwrap_or(list.entries.len() as u64)
+            };
+            card.meta.set_text(&format!("{source} · {count} videos"));
             crate::presentation::register(&art, &card);
             crate::artwork::load_playlist(&art, list, 420, 630);
             row.set_child(Some(&card.root));
@@ -450,7 +507,7 @@ fn entry_row(list: &Rc<Playlist>, position: usize, entry: &Entry) -> gtk::Box {
     if offline {
         line.append(&widgets::label("Offline", "dim"));
     }
-    if list.origin.is_none() {
+    if list.origin.is_none() && list.smart_rule.is_none() {
         for (icon, delta) in [("go-up-symbolic", -1), ("go-down-symbolic", 1)] {
             let button = nyx_ui::widgets::icon_button(icon, if delta < 0 { "Move up" } else { "Move down" });
             button.set_sensitive(if delta < 0 { position > 0 } else { position + 1 < list.entries.len() });
@@ -475,7 +532,7 @@ fn entry_poster(list: &Rc<Playlist>, position: usize, entry: &Entry) -> gtk::Box
     let media = servers::latest_watch(entry.media.clone());
     let (art, card) = crate::library::poster_card(&media, false);
     crate::artwork::load_poster(&art, &media, 420, 630);
-    if list.origin.is_none() {
+    if list.origin.is_none() && list.smart_rule.is_none() {
         let actions = widgets::hbox(4);
         for (icon, delta) in [("go-up-symbolic", -1), ("go-down-symbolic", 1)] {
             let button = nyx_ui::widgets::icon_button(icon, if delta < 0 { "Move up" } else { "Move down" });
@@ -716,21 +773,58 @@ fn next_index(index: Option<usize>, delta: isize, len: usize) -> Option<usize> {
 pub fn has_queue() -> bool {
     QUEUE.with(|q| !q.borrow().entries.is_empty())
 }
-pub fn can_step(delta: isize) -> bool {
+pub fn queue_snapshot() -> (Vec<MediaItem>, Option<usize>) {
     QUEUE.with(|q| {
         let q = q.borrow();
-        next_index(q.index, delta, q.entries.len()).is_some()
+        (q.entries.iter().map(|e| e.media.clone()).collect(), q.index)
     })
 }
+pub fn jump_queue(position: usize) {
+    play_at(position, 1);
+}
+pub fn play_items(items: Vec<MediaItem>) {
+    if items.is_empty() {
+        return;
+    }
+    let entries = items
+        .into_iter()
+        .map(|media| Entry { id: uuid::Uuid::new_v4().to_string(), media })
+        .collect();
+    start(entries, 0);
+}
+pub fn can_step(delta: isize) -> bool {
+    if has_queue() {
+        return QUEUE.with(|q| {
+            let q = q.borrow();
+            next_index(q.index, delta, q.entries.len()).is_some()
+        });
+    }
+    episode_neighbor(delta).is_some()
+}
 pub fn advance(delta: isize) {
-    let (index, has_queue) = QUEUE.with(|q| {
+    let (index, queued) = QUEUE.with(|q| {
         let q = q.borrow();
         (next_index(q.index, delta, q.entries.len()), !q.entries.is_empty())
     });
     if let Some(index) = index {
         play_at(index, delta);
-    } else if has_queue && delta > 0 {
+    } else if queued && delta > 0 {
         window::status("Playlist finished.");
+    } else if !queued
+        && let Some(neighbor) = episode_neighbor(delta)
+    {
+        let _ = crate::library::play_queued(&neighbor);
+    }
+}
+fn episode_neighbor(delta: isize) -> Option<MediaItem> {
+    let player = window::player()?;
+    let media = player.borrow().media()?.clone();
+    if delta > 0 {
+        crate::library::next_episode(&media)
+    } else if delta < 0 {
+        crate::library::previous_episode(&media)
+    } else {
+        None
     }
 }
 fn play_at(mut index: usize, delta: isize) {

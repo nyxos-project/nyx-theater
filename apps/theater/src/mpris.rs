@@ -38,6 +38,7 @@ enum Command {
     SetPosition(String, i64),
     OpenUri(String),
     Volume(f64),
+    Rate(f64),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -47,12 +48,14 @@ struct Meta {
     title: String,
     show: String,
     episode: Option<u32>,
+    art_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct Snapshot {
     status: &'static str,
     volume: f64,
+    rate: f64,
     position_us: i64,
     at: Instant,
     can_next: bool,
@@ -65,6 +68,7 @@ impl Default for Snapshot {
         Snapshot {
             status: "Stopped",
             volume: 1.0,
+            rate: 1.0,
             position_us: 0,
             at: Instant::now(),
             can_next: false,
@@ -96,8 +100,8 @@ enum Signal {
     Seeked(i64),
 }
 
-fn track_id(title: &str, show: &str, episode: Option<u32>) -> String {
-    let hash = format!("{:x}", Sha256::digest(format!("{show}\0{title}\0{episode:?}")));
+fn track_id(item_id: Option<&str>, title: &str, show: &str, episode: Option<u32>) -> String {
+    let hash = format!("{:x}", Sha256::digest(format!("{}\0{show}\0{title}\0{episode:?}", item_id.unwrap_or_default())));
     format!("/io/github/design_nexus/nyx/Theater/title/{}", &hash[..16])
 }
 
@@ -131,6 +135,9 @@ fn metadata(meta: &Option<Meta>) -> HashMap<String, OwnedValue> {
     }
     if let Some(n) = t.episode {
         put("xesam:trackNumber", Value::from(n as i32));
+    }
+    if let Some(url) = &t.art_url {
+        put("mpris:artUrl", Value::from(url.as_str()));
     }
     m
 }
@@ -251,12 +258,13 @@ impl Player {
 
     #[zbus(property)]
     fn rate(&self) -> f64 {
-        1.0
+        self.snap().rate
     }
 
-    /// Theater plays at normal speed only (MinimumRate = MaximumRate = 1).
     #[zbus(property)]
-    fn set_rate(&mut self, _value: f64) {}
+    fn set_rate(&mut self, value: f64) {
+        self.send(Command::Rate(value));
+    }
 
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, OwnedValue> {
@@ -280,12 +288,12 @@ impl Player {
 
     #[zbus(property)]
     fn minimum_rate(&self) -> f64 {
-        1.0
+        0.25
     }
 
     #[zbus(property)]
     fn maximum_rate(&self) -> f64 {
-        1.0
+        4.0
     }
 
     #[zbus(property)]
@@ -336,6 +344,7 @@ fn serve(name: String, state: Shared, tx: async_channel::Sender<Command>, signal
                     for p in props {
                         match p {
                             "PlaybackStatus" => guard.playback_status_changed(emitter).await?,
+                            "Rate" => guard.rate_changed(emitter).await?,
                             "Metadata" => guard.metadata_changed(emitter).await?,
                             "Volume" => guard.volume_changed(emitter).await?,
                             "CanGoNext" => guard.can_go_next_changed(emitter).await?,
@@ -358,37 +367,43 @@ fn serve(name: String, state: Shared, tx: async_channel::Sender<Command>, signal
     Ok(())
 }
 
-fn snapshot() -> Snapshot {
+fn snapshot() -> Option<Snapshot> {
     let settings = crate::prefs::get();
     let volume = if settings.muted { 0.0 } else { settings.volume };
     let Some(player) = window::player() else {
-        return Snapshot { volume, ..Snapshot::default() };
+        return Some(Snapshot { volume, ..Snapshot::default() });
     };
     let Ok(p) = player.try_borrow() else {
-        return Snapshot { volume, ..Snapshot::default() };
+        return None;
     };
     if !p.has_video() {
-        return Snapshot { volume, ..Snapshot::default() };
+        return Some(Snapshot { volume, ..Snapshot::default() });
     }
     let episode = p.media().filter(|m| m.kind == MediaKind::Episode);
     let show = episode.and_then(|m| m.tv.series_title.clone()).unwrap_or_default();
     let number = episode.and_then(|m| m.episode_number);
     let title = p.title.clone();
-    Snapshot {
-        status: if p.paused { "Paused" } else { "Playing" },
+    let item_id = p.media().map(|m| m.id.id.as_str());
+    let art_url = p
+        .media()
+        .and_then(|m| m.poster.as_deref().and_then(|key| crate::artwork::cached_file_url(&m.id.server, key, 400, 600)));
+    Some(Snapshot {
+        status: if !p.loaded || p.paused || p.is_buffering() { "Paused" } else { "Playing" },
         volume,
+        rate: p.speed,
         position_us: (p.position * 1e6) as i64,
         at: Instant::now(),
         can_next: playlists::can_step(1),
         can_previous: playlists::can_step(-1),
         meta: Some(Meta {
-            track_id: track_id(&title, &show, number),
+            track_id: track_id(item_id, &title, &show, number),
             length_us: (p.duration() * 1e6) as i64,
             title,
             show,
             episode: number,
+            art_url,
         }),
-    }
+    })
 }
 
 /// What changed between two snapshots, by MPRIS property name, and whether playback
@@ -400,6 +415,9 @@ fn changes(prev: &Snapshot, now: &Snapshot) -> (Vec<&'static str>, bool) {
     }
     if (prev.volume - now.volume).abs() > 1e-6 {
         changed.push("Volume");
+    }
+    if (prev.rate - now.rate).abs() > 1e-3 {
+        changed.push("Rate");
     }
     if prev.can_next != now.can_next {
         changed.push("CanGoNext");
@@ -431,7 +449,13 @@ fn handle(app: &gtk::Application, c: Command) {
                 w.present();
             }
         }
-        Command::Quit => app.quit(),
+        Command::Quit => {
+            if let Some(w) = window::window() {
+                w.close();
+            } else {
+                app.quit();
+            }
+        }
         Command::Play => control("resume", 0.0),
         Command::Pause => control("pause", 0.0),
         Command::PlayPause => control("toggle", 0.0),
@@ -452,7 +476,7 @@ fn handle(app: &gtk::Application, c: Command) {
             }
         }
         Command::SetPosition(id, us) => {
-            let now = snapshot();
+            let Some(now) = snapshot() else { return; };
             if let (Some(meta), Some(p)) = (now.meta, window::player())
                 && meta.track_id == id
                 && us >= 0
@@ -467,8 +491,16 @@ fn handle(app: &gtk::Application, c: Command) {
             }
         }
         Command::Volume(v) => {
+            if crate::prefs::get().muted && v == 0.0 {
+                return;
+            }
             if let Some(p) = window::player() {
                 p.borrow().set_volume(v);
+            }
+        }
+        Command::Rate(r) => {
+            if let Some(p) = window::player() {
+                p.borrow().set_speed(r);
             }
         }
     }
@@ -483,7 +515,8 @@ pub fn start(app: &gtk::Application) {
     } else {
         BUS_NAME.to_string()
     };
-    let shared: Shared = Arc::new(Mutex::new(snapshot()));
+    let initial = snapshot().unwrap_or_default();
+    let shared: Shared = Arc::new(Mutex::new(initial.clone()));
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<Command>();
     let (sig_tx, sig_rx) = mpsc::channel::<Signal>();
     {
@@ -498,9 +531,9 @@ pub fn start(app: &gtk::Application) {
             .ok();
     }
 
-    let last = std::rc::Rc::new(std::cell::RefCell::new(snapshot()));
+    let last = std::rc::Rc::new(std::cell::RefCell::new(initial));
     let refresh = std::rc::Rc::new(move || {
-        let now = snapshot();
+        let Some(now) = snapshot() else { return; };
         let (changed, jumped) = changes(&last.borrow(), &now);
         if let Ok(mut s) = shared.lock() {
             *s = now.clone();
@@ -540,7 +573,7 @@ mod tests {
             status: "Playing",
             position_us: (position_s * 1e6) as i64,
             meta: Some(Meta {
-                track_id: track_id(title, "", None),
+                track_id: track_id(None, title, "", None),
                 length_us: 3_600_000_000,
                 title: title.into(),
                 ..Meta::default()
@@ -551,9 +584,9 @@ mod tests {
 
     #[test]
     fn track_ids_are_object_paths() {
-        let id = track_id("Movie: The Sequel (2024) – ünïcode", "Show", Some(3));
+        let id = track_id(None, "Movie: The Sequel (2024) – ünïcode", "Show", Some(3));
         assert!(ObjectPath::try_from(id.as_str()).is_ok(), "{id}");
-        assert_ne!(id, track_id("Movie: The Sequel (2024) – ünïcode", "Show", Some(4)));
+        assert_ne!(id, track_id(None, "Movie: The Sequel (2024) – ünïcode", "Show", Some(4)));
     }
 
     #[test]

@@ -21,10 +21,35 @@ pub struct Playlist {
     pub poster: Option<String>,
     #[serde(default)]
     pub count: Option<u64>,
+    #[serde(default)]
+    pub smart_rule: Option<crate::browse::State>,
+    #[serde(default)]
+    pub smart_page: Option<String>,
 }
 impl Playlist {
     pub fn new(title: String) -> Self {
-        Self { id: uuid::Uuid::new_v4().to_string(), title, origin: None, entries: vec![], poster: None, count: None }
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            origin: None,
+            entries: vec![],
+            poster: None,
+            count: None,
+            smart_rule: None,
+            smart_page: None,
+        }
+    }
+    pub fn new_smart(title: String, page: String, rule: crate::browse::State) -> Self {
+        Self {
+            id: format!("smart:{}", uuid::Uuid::new_v4()),
+            title,
+            origin: None,
+            entries: vec![],
+            poster: None,
+            count: None,
+            smart_rule: Some(rule),
+            smart_page: Some(page),
+        }
     }
     pub fn add(&mut self, item: MediaItem) {
         self.entries.push(Entry { id: uuid::Uuid::new_v4().to_string(), media: item });
@@ -55,7 +80,9 @@ impl Store {
     pub fn list(&self) -> Result<Vec<Playlist>> {
         let mut statement = self.0.prepare("SELECT body FROM playlists ORDER BY id").map_err(|_| failure())?;
         let rows = statement.query_map([], |r| r.get::<_, String>(0)).map_err(|_| failure())?;
-        rows.map(|row| serde_json::from_str(&row.map_err(|_| failure())?).map_err(|_| failure())).collect()
+        Ok(rows
+            .filter_map(|row| row.ok().and_then(|body| serde_json::from_str::<Playlist>(&body).ok()))
+            .collect())
     }
     pub fn load(&self, id: &str) -> Result<Playlist> {
         let body: String =
@@ -71,6 +98,18 @@ impl Store {
             )
             .map_err(|_| failure())?;
         Ok(())
+    }
+    pub fn upsert_remote(&mut self, lists: &[Playlist]) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| failure())?;
+        for list in lists {
+            let body = serde_json::to_string(list).map_err(|_| failure())?;
+            tx.execute(
+                "INSERT INTO playlists(id,body) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                params![list.id, body],
+            )
+            .map_err(|_| failure())?;
+        }
+        tx.commit().map_err(|_| failure())
     }
     pub fn edit(&mut self, id: &str, edit: impl FnOnce(&mut Playlist)) -> Result<()> {
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| failure())?;

@@ -2,10 +2,18 @@
 use gtk::{glib, prelude::*};
 use nyx_media_model::{MediaItem, PlaybackMode, PlaybackProgress, PlaybackRequest, PlaybackSource, PlaybackState};
 use nyx_playback::{
-    mpv::{Data, EndReason, Event, FORMAT_DOUBLE, FORMAT_FLAG, FORMAT_NODE, Mpv},
+    mpv::{Data, EndReason, Event, FORMAT_DOUBLE, FORMAT_FLAG, FORMAT_INT64, FORMAT_NODE, Mpv},
     video,
 };
-use std::{cell::RefCell, rc::Rc, time::Instant};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 type Failure = Rc<dyn Fn(&str)>;
 type ReportingHold = RefCell<Option<gtk::gio::ApplicationHoldGuard>>;
@@ -34,40 +42,58 @@ pub struct Playback {
     pub position: f64,
     pub title: String,
     pub loaded: bool,
+    loaded_once: bool,
     up_next_offered: bool,
     pub paused: bool,
+    pub buffering: bool,
+    pub speed: f64,
+    dwidth: i32,
+    dheight: i32,
     pub tracks: serde_json::Value,
     pub chapters: serde_json::Value,
     remote: Option<Remote>,
     resume_at: Option<f64>,
+    initial_paused: bool,
     stream_offset: f64,
     part_end: Option<f64>,
     burned_subtitle: Option<i64>,
+    base_mode: Option<PlaybackMode>,
+    preferred_audio_id: Option<String>,
     generation: u64,
+    pending_starts: u32,
     pending: Option<StreamPlan>,
+    pending_seek: std::cell::Cell<Option<f64>>,
     requested_server: Option<nyx_media_model::ServerId>,
     subtitles: Vec<nyx_media_model::ExternalSubtitle>,
     subtitle_tracks: std::collections::HashMap<i64, i64>,
     subtitle_choice: Option<i64>,
     subtitle_load: u64,
-    subtitle_requests: Option<async_channel::Sender<(i64, u64)>>,
-    requests: Option<async_channel::Sender<(f64, bool, PlaybackMode)>>,
+    subtitle_mailbox: Rc<RefCell<Option<(i64, u64)>>>,
+    subtitle_wake: Option<async_channel::Sender<()>>,
+    stream_mailbox: Rc<RefCell<Option<(f64, bool, PlaybackMode)>>>,
+    stream_wake: Option<async_channel::Sender<()>>,
     /// Where the stream last ended early and was reopened; a second early end there is a
     /// failure, not another retry.
     early_end_at: Option<f64>,
 }
 impl Playback {
     pub fn attach(window: &gtk::ApplicationWindow, failure: Failure) -> Rc<RefCell<Self>> {
-        let (requests, receive) = async_channel::bounded(1);
+        let (stream_wake, receive) = async_channel::bounded(1);
+        let (subtitle_wake, subtitle_receive) = async_channel::bounded(1);
         let mut state = Self::default();
-        state.requests = Some(requests);
-        let (subtitle_requests, subtitle_receive) = async_channel::bounded(1);
-        state.subtitle_requests = Some(subtitle_requests);
+        state.speed = 1.0;
+        state.dwidth = 1280;
+        state.dheight = 720;
+        state.stream_wake = Some(stream_wake);
+        state.subtitle_wake = Some(subtitle_wake);
+        let stream_mailbox = state.stream_mailbox.clone();
+        let subtitle_mailbox = state.subtitle_mailbox.clone();
         let player = Rc::new(RefCell::new(state));
         let weak_subtitles = Rc::downgrade(&player);
         glib::spawn_future_local(async move {
-            while let Ok((id, generation)) = subtitle_receive.recv().await {
+            while subtitle_receive.recv().await.is_ok() {
                 let Some(player) = weak_subtitles.upgrade() else { break };
+                let Some((id, generation)) = subtitle_mailbox.borrow_mut().take() else { continue };
                 let current = {
                     let p = player.borrow();
                     p.generation == generation && p.subtitle_choice.is_none_or(|choice| choice == id)
@@ -79,8 +105,9 @@ impl Playback {
         });
         let weak_requests = Rc::downgrade(&player);
         glib::spawn_future_local(async move {
-            while let Ok((position, paused, mode)) = receive.recv().await {
+            while receive.recv().await.is_ok() {
                 let Some(player) = weak_requests.upgrade() else { break };
+                let Some((position, paused, mode)) = stream_mailbox.borrow_mut().take() else { continue };
                 Self::request_stream(&player, position, paused, mode);
             }
         });
@@ -92,6 +119,18 @@ impl Playback {
         }
         player
     }
+    fn queue_stream_request(&self, position: f64, paused: bool, mode: PlaybackMode) {
+        *self.stream_mailbox.borrow_mut() = Some((position, paused, mode));
+        if let Some(wake) = &self.stream_wake {
+            let _ = wake.try_send(());
+        }
+    }
+    fn queue_subtitle_request(&self, id: i64, generation: u64) {
+        *self.subtitle_mailbox.borrow_mut() = Some((id, generation));
+        if let Some(wake) = &self.subtitle_wake {
+            let _ = wake.try_send(());
+        }
+    }
     fn initialize(&mut self) -> Result<(), String> {
         if self.mpv.is_some() {
             return Ok(());
@@ -99,9 +138,11 @@ impl Playback {
         let window = self.window.upgrade().ok_or("The playback window was closed")?;
         let player = self.owner.upgrade().ok_or("Playback was closed")?;
         let failure = self.failure.clone().ok_or("Playback is unavailable")?;
+        let settings = crate::prefs::get();
+        let hwdec = if settings.hwdec.is_empty() { "auto-safe" } else { settings.hwdec.as_str() };
         let result = Mpv::new(&[
             ("vo", "libmpv"),
-            ("hwdec", "auto-safe"),
+            ("hwdec", hwdec),
             ("idle", "yes"),
             ("keep-open", "yes"),
             ("config", "no"),
@@ -120,8 +161,7 @@ impl Playback {
                 .upgrade()
                 .and_then(|p| {
                     let p = p.try_borrow().ok()?;
-                    let m = p.mpv.as_ref()?;
-                    Some((m.get_i64("dwidth").unwrap_or(1280) as i32, m.get_i64("dheight").unwrap_or(720) as i32))
+                    Some((p.dwidth.max(1), p.dheight.max(1)))
                 })
                 .unwrap_or((1280, 720))
         }) {
@@ -133,9 +173,21 @@ impl Playback {
         mpv.observe("eof-reached", FORMAT_FLAG);
         mpv.observe("track-list", FORMAT_NODE);
         mpv.observe("chapter-list", FORMAT_NODE);
+        mpv.observe("dwidth", FORMAT_INT64);
+        mpv.observe("dheight", FORMAT_INT64);
+        mpv.observe("speed", FORMAT_DOUBLE);
+        mpv.observe("paused-for-cache", FORMAT_FLAG);
         let settings = crate::prefs::get();
-        let _ = mpv.set_f64("volume", settings.volume * 100.0);
+        let _ = mpv.set_f64("volume", crate::prefs::sanitized_volume(settings.volume) * 100.0);
         let _ = mpv.set_flag("mute", settings.muted);
+        if !settings.preferred_audio_lang.is_empty() {
+            let _ = mpv.set_str("alang", &settings.preferred_audio_lang);
+        }
+        if !settings.preferred_sub_lang.is_empty() {
+            let _ = mpv.set_str("slang", &settings.preferred_sub_lang);
+        }
+        let _ = mpv.set_f64("sub-scale", settings.sub_scale.clamp(0.5, 2.5));
+        let _ = mpv.set_i64("sub-pos", settings.sub_pos.clamp(50, 100));
         self.mpv = Some(mpv);
         let weak = Rc::downgrade(&player);
         let failure = failure.clone();
@@ -149,94 +201,93 @@ impl Playback {
                 let mut p = player.borrow_mut();
                 while let Some(event) = p.mpv.as_ref().and_then(Mpv::next_event) {
                     match event {
+                        Event::StartFile => {
+                            p.pending_starts = p.pending_starts.saturating_sub(1);
+                        }
                         Event::Property { name, data: Data::Double(value) } if name == "time-pos" => {
-                            if p.pending.is_none() {
+                            if p.pending.is_none() && p.pending_starts == 0 {
                                 p.position = value + p.stream_offset;
+                                p.pending_seek.set(None);
+                                if p.early_end_at.is_some_and(|e| p.position - e > 10.0) {
+                                    p.early_end_at = None;
+                                }
                             }
                         }
                         Event::Property { name, data: Data::Double(value) } if name == "duration" => {
-                            if p.part_end.is_none() && p.stream_offset == 0.0 && !p.is_transcoding() || p.duration <= 0.0 {
+                            if p.pending_starts == 0
+                                && ((p.part_end.is_none() && p.stream_offset == 0.0 && !p.is_transcoding()) || p.duration <= 1.0)
+                            {
                                 p.duration = value + p.stream_offset;
                             }
                         }
-                        Event::FileLoaded if p.pending.is_none() => {
+                        Event::Property { name, data: Data::Int(value) } if name == "dwidth" && value > 0 => {
+                            p.dwidth = value as i32;
+                        }
+                        Event::Property { name, data: Data::Int(value) } if name == "dheight" && value > 0 => {
+                            p.dheight = value as i32;
+                        }
+                        Event::Property { name, data: Data::Double(value) } if name == "speed" && value > 0.0 => {
+                            p.speed = value;
+                        }
+                        Event::Property { name, data: Data::Flag(value) } if name == "paused-for-cache" => {
+                            p.buffering = value;
+                        }
+                        Event::FileLoaded if p.pending.is_none() && p.pending_starts == 0 => {
                             p.loaded = true;
+                            p.loaded_once = true;
+                            p.buffering = false;
                             if let Some(position) = p.resume_at.take() {
                                 p.seek(position);
                                 p.position = position;
                             }
+                            if let Some(aid) = p.preferred_audio_id.clone() {
+                                p.set_string("aid", &aid);
+                            }
                             match p.preferred_subtitle() {
                                 Some(id) if id >= 0 && p.burned_subtitle != Some(id) => {
-                                    if let Some(requests) = &p.subtitle_requests {
-                                        let _ = requests.try_send((id, p.generation));
-                                    }
+                                    p.queue_subtitle_request(id, p.generation);
                                 }
                                 Some(-1) => p.set_string("sid", "no"),
+                                Some(id) if id <= -2 => {
+                                    let idx = (-id - 2 + 1).to_string();
+                                    p.set_string("sid", &idx);
+                                }
                                 None if !crate::prefs::get().auto_subtitles => p.set_string("sid", "no"),
                                 _ => {}
                             }
-                            p.report(true);
-                        }
-                        Event::Property { name, data: Data::Flag(true) } if name == "eof-reached" => {
-                            if p.loaded && p.part_end.is_some_and(|end| end + 0.001 < p.duration) {
-                                retry = Some((
-                                    p.part_end.unwrap(),
-                                    p.paused,
-                                    p.remote.as_ref().map(|r| r.mode).unwrap_or(PlaybackMode::Direct),
-                                ));
-                                p.loaded = false;
-                            } else if p.loaded && p.duration > 0.0 && p.position >= p.duration - 2.0 {
-                                finished_item = p.remote.as_ref().map(|r| r.media.clone());
-                                p.finish_remote();
-                                p.loaded = false;
-                                completed = true;
-                            } else if p.loaded && p.duration > 0.0 && p.remote.is_some() {
-                                // The stream ended well before the video did (a dropped
-                                // connection): reopen it where it stopped, once.
-                                let at = p.position;
-                                if p.early_end_at.is_some_and(|e| (e - at).abs() < 5.0) {
-                                    p.early_end_at = None;
-                                    p.finish_remote();
-                                    failed = true;
-                                } else {
-                                    p.early_end_at = Some(at);
-                                    retry =
-                                        Some((at, p.paused, p.remote.as_ref().map(|r| r.mode).unwrap_or(PlaybackMode::Direct)));
-                                }
-                                p.loaded = false;
+                            if p.initial_paused {
+                                p.set_string("pause", "yes");
+                                p.paused = true;
+                                p.initial_paused = false;
                             }
+                            p.report(true);
+                            crate::inhibit::set_playing(p.loaded && !p.paused);
                         }
-                        Event::Property { name, data: Data::Flag(value) } if name == "pause" => {
+                        Event::Property { name, data: Data::Flag(true) } if name == "eof-reached" && p.pending_starts == 0 => {
+                            p.handle_eof(&mut retry, &mut failed, &mut completed, &mut finished_item);
+                        }
+                        Event::Property { name, data: Data::Flag(value) } if name == "pause" && p.pending_starts == 0 => {
                             p.paused = value;
                             if p.loaded {
                                 p.report(true);
                             }
+                            crate::inhibit::set_playing(p.loaded && !p.paused);
                         }
                         Event::Property { name, data: Data::Node(value) } if name == "track-list" => p.tracks = value,
                         Event::Property { name, data: Data::Node(value) } if name == "chapter-list" => p.chapters = value,
-                        Event::EndFile { reason: EndReason::Eof, error: None } if p.loaded => {
-                            if p.part_end.is_some_and(|end| end + 0.001 < p.duration) {
-                                retry = Some((
-                                    p.part_end.unwrap(),
-                                    p.paused,
-                                    p.remote.as_ref().map(|r| r.mode).unwrap_or(PlaybackMode::Direct),
-                                ));
-                            } else {
-                                finished_item = p.remote.as_ref().map(|r| r.media.clone());
-                                p.finish_remote();
-                                completed = true;
-                            }
-                            p.loaded = false;
+                        Event::EndFile { reason: EndReason::Eof, error: None } if p.loaded && p.pending_starts == 0 => {
+                            p.handle_eof(&mut retry, &mut failed, &mut completed, &mut finished_item);
                         }
-                        Event::EndFile { error: Some(_), .. } => {
+                        Event::EndFile { error: Some(_), .. } if p.pending_starts == 0 => {
                             if p.remote.as_ref().is_some_and(|r| r.mode == PlaybackMode::Direct && r.allow_transcode) {
                                 retry = Some((p.resume_at.unwrap_or(p.position), p.paused, PlaybackMode::Transcode));
                                 p.loaded = false;
                             } else if p.pending.is_none() {
-                                p.finish_remote();
+                                p.finish_remote(false);
                                 p.loaded = false;
                                 failed = true;
                             }
+                            crate::inhibit::set_playing(false);
                         }
                         _ => {}
                     }
@@ -244,17 +295,20 @@ impl Playback {
                 if p.loaded {
                     p.report(false);
                 }
-                let prefs = crate::prefs::get();
-                if p.duration - p.position > prefs.up_next_seconds.min(30) as f64 {
+                let (autoplay_next, up_next_seconds) = {
+                    let prefs = crate::prefs::get();
+                    (prefs.autoplay_next, crate::prefs::sanitized_up_next_seconds(prefs.up_next_seconds))
+                };
+                if p.duration - p.position > up_next_seconds as f64 {
                     p.up_next_offered = false;
                 }
                 let preview = if p.loaded
                     && !p.paused
                     && !p.up_next_offered
-                    && prefs.autoplay_next
-                    && prefs.up_next_seconds > 0
+                    && autoplay_next
+                    && up_next_seconds > 0
                     && p.duration > 60.0
-                    && p.duration - p.position <= prefs.up_next_seconds.min(30) as f64
+                    && p.duration - p.position <= up_next_seconds as f64
                     && !crate::playlists::has_queue()
                 {
                     p.up_next_offered = true;
@@ -286,6 +340,45 @@ impl Playback {
         });
         Ok(())
     }
+    fn handle_eof(
+        &mut self,
+        retry: &mut Option<(f64, bool, PlaybackMode)>,
+        failed: &mut bool,
+        completed: &mut bool,
+        finished_item: &mut Option<MediaItem>,
+    ) {
+        if !self.loaded {
+            return;
+        }
+        let tolerance = (self.duration * 0.01).max(5.0);
+        if self.part_end.is_some_and(|end| end + 0.001 < self.duration) {
+            *retry = Some((
+                self.part_end.unwrap(),
+                self.paused,
+                self.remote.as_ref().map(|r| r.mode).unwrap_or(PlaybackMode::Direct),
+            ));
+            self.loaded = false;
+        } else if self.remote.is_none() || self.duration <= 0.0 || self.position >= self.duration - tolerance {
+            *finished_item = self.remote.as_ref().map(|r| r.media.clone());
+            self.early_end_at = None;
+            self.finish_remote(false);
+            self.loaded = false;
+            *completed = true;
+            crate::inhibit::set_playing(false);
+        } else {
+            let at = self.position;
+            if self.early_end_at.is_some_and(|e| (e - at).abs() < 5.0) {
+                self.early_end_at = None;
+                self.finish_remote(false);
+                *failed = true;
+            } else {
+                self.early_end_at = Some(at);
+                *retry = Some((at, self.paused, self.remote.as_ref().map(|r| r.mode).unwrap_or(PlaybackMode::Direct)));
+            }
+            self.loaded = false;
+            crate::inhibit::set_playing(false);
+        }
+    }
     pub fn begin_request(&mut self, server: nyx_media_model::ServerId) -> u64 {
         self.requested_server = Some(server);
         self.generation = self.generation.wrapping_add(1);
@@ -296,32 +389,51 @@ impl Playback {
         self.generation == generation
     }
     pub fn open(&mut self, uri: &str) -> Result<(), String> {
+        self.open_with_options(uri, false, true)
+    }
+    fn open_with_options(&mut self, uri: &str, paused: bool, reset_user_choices: bool) -> Result<(), String> {
         self.initialize()?;
-        self.finish_remote();
+        self.finish_remote(false);
         crate::window::reset_up_next();
         self.up_next_offered = false;
         self.generation = self.generation.wrapping_add(1);
         self.pending = None;
+        self.pending_seek.set(None);
         self.resume_at = None;
+        self.initial_paused = paused;
         self.stream_offset = 0.0;
         self.part_end = None;
         self.burned_subtitle = None;
+        self.early_end_at = None;
+        self.buffering = false;
         self.requested_server = None;
         self.subtitles.clear();
         self.subtitle_tracks.clear();
-        self.subtitle_choice = None;
+        if reset_user_choices {
+            self.subtitle_choice = None;
+            self.preferred_audio_id = None;
+            self.base_mode = None;
+        }
         self.subtitle_load = self.subtitle_load.wrapping_add(1);
         let mpv = self.mpv.as_ref().ok_or("Playback is unavailable")?;
+        let _ = mpv.set_str("video-aspect-override", "no");
+        if reset_user_choices {
+            let _ = mpv.set_f64("speed", 1.0);
+            self.speed = 1.0;
+        }
+        mpv.set_flag("pause", paused)?;
         mpv.command(&["loadfile", uri, "replace"])?;
-        mpv.set_flag("pause", false)?;
+        self.pending_starts += 1;
         self.title =
             gtk::gio::File::for_uri(uri).basename().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Video".into());
         self.duration = 0.0;
         self.position = 0.0;
         self.loaded = false;
-        self.paused = false;
+        self.loaded_once = false;
+        self.paused = paused;
         self.tracks = serde_json::Value::Null;
         self.chapters = serde_json::Value::Null;
+        crate::inhibit::set_playing(false);
         Ok(())
     }
     pub fn open_remote(
@@ -333,6 +445,20 @@ impl Playback {
         version_id: String,
         allow_transcode: bool,
     ) -> Result<(), String> {
+        self.open_remote_with_options(source, item, client, (resume_ms > 0).then(|| (resume_ms as f64 / 1000.0 - 3.0).max(0.0)), version_id, allow_transcode, false, true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn open_remote_with_options(
+        &mut self,
+        source: PlaybackSource,
+        item: MediaItem,
+        client: crate::servers::Client,
+        seek_to: Option<f64>,
+        version_id: String,
+        allow_transcode: bool,
+        paused: bool,
+        reset_user_choices: bool,
+    ) -> Result<(), String> {
         let opened = (|| {
             if !source.headers.is_empty() {
                 return Err("Unsupported playback authentication");
@@ -341,7 +467,7 @@ impl Playback {
                 std::iter::once(source.url.as_str()).chain(source.additional_urls.iter().map(String::as_str)),
             )
             .ok_or("The server returned an empty playback source")?;
-            self.open(&timeline).map_err(|_| "Playback could not start")
+            self.open_with_options(&timeline, paused, reset_user_choices).map_err(|_| "Playback could not start")
         })();
         if let Err(error) = opened {
             client.discard_session(source.session_id, source.mode);
@@ -353,8 +479,10 @@ impl Playback {
         self.burned_subtitle = source.burned_subtitle;
         self.stream_offset = source.stream_offset_ms as f64 / 1000.0;
         self.position = self.stream_offset;
-        self.resume_at = (source.mode == PlaybackMode::Direct && resume_ms > 0)
-            .then_some((resume_ms as f64 / 1000.0 - 3.0).max(self.stream_offset));
+        self.resume_at = (source.mode == PlaybackMode::Direct).then_some(seek_to).flatten().map(|s| s.max(self.stream_offset));
+        if self.base_mode.is_none() {
+            self.base_mode = Some(source.mode);
+        }
         self.subtitles = source.subtitles;
         self.remote = Some(Remote::new(client, item, source.session_id, version_id, source.mode, allow_transcode));
         Ok(())
@@ -381,8 +509,8 @@ impl Playback {
                 })
                 .or_else(|| p.pending.clone());
             let Some(plan) = plan else { return };
-            let position = position.max(0.0).min(if p.duration > 0.5 { p.duration - 0.5 } else { f64::MAX });
-            p.finish_remote();
+            let position = position.max(0.0).min(if p.duration > 0.5 { p.duration - 0.5 } else { p.duration.max(0.0) });
+            p.finish_remote(true);
             if let Some(m) = &p.mpv {
                 let _ = m.command(&["stop"]);
             }
@@ -424,19 +552,17 @@ impl Playback {
                 }
                 p.pending = None;
                 let result = result.map_err(|error| error.to_string()).and_then(|source| {
-                    p.open_remote(
+                    p.open_remote_with_options(
                         source,
                         plan.item,
                         plan.client,
-                        ((position + 3.0) * 1000.0) as u64,
+                        (position > 0.0).then_some(position),
                         plan.version,
                         plan.mode == PlaybackMode::Direct,
+                        paused,
+                        false,
                     )?;
                     p.subtitle_choice = plan.subtitle_choice;
-                    if paused {
-                        p.set_string("pause", "yes");
-                        p.paused = true;
-                    }
                     Ok(())
                 });
                 drop(p);
@@ -461,8 +587,16 @@ impl Playback {
             remote.send(if self.paused { PlaybackState::Paused } else { PlaybackState::Playing }, self.position, self.duration);
         }
     }
-    fn finish_remote(&mut self) {
+    fn finish_remote(&mut self, intra_seek: bool) {
         if let Some(mut remote) = self.remote.take() {
+            if !self.loaded_once && remote.mode == PlaybackMode::Direct {
+                remote.client.discard_session(remote.session, remote.mode);
+                return;
+            }
+            if intra_seek {
+                remote.client.discard_session(remote.session, remote.mode);
+                return;
+            }
             remote.send(PlaybackState::Stopped, self.resume_at.unwrap_or(self.position), self.duration);
         }
     }
@@ -476,6 +610,9 @@ impl Playback {
                 .flatten()
         })
     }
+    pub fn is_buffering(&self) -> bool {
+        self.buffering || (self.has_video() && !self.loaded)
+    }
     pub fn subtitle_options(&self) -> Vec<(i64, String, String, bool)> {
         self.subtitles
             .iter()
@@ -484,6 +621,9 @@ impl Playback {
             .collect()
     }
     pub fn choose_track(&mut self, property: &str, id: &str) {
+        if property == "aid" {
+            self.preferred_audio_id = Some(id.to_owned());
+        }
         if property == "sid" {
             self.subtitle_load = self.subtitle_load.wrapping_add(1);
             self.subtitle_choice = Some(if id == "no" {
@@ -492,15 +632,15 @@ impl Playback {
                 self.subtitle_tracks
                     .iter()
                     .find_map(|(external, loaded)| (Some(*loaded) == id.parse::<i64>().ok()).then_some(*external))
-                    .unwrap_or(-2)
+                    .unwrap_or_else(|| {
+                        id.parse::<i64>().ok().map(|n| -1 - n).unwrap_or(-2)
+                    })
             });
         }
         self.set_string(property, id);
-        if property == "sid"
-            && self.burned_subtitle.is_some()
-            && let Some(requests) = &self.requests
-        {
-            let _ = requests.try_send((self.position, self.paused, PlaybackMode::Transcode));
+        if property == "sid" && self.burned_subtitle.is_some() {
+            let mode = self.base_mode.unwrap_or(PlaybackMode::Direct);
+            self.queue_stream_request(self.position, self.paused, mode);
         }
     }
     pub fn subtitles_burned(&self) -> bool {
@@ -518,9 +658,8 @@ impl Playback {
                 if p.burned_subtitle == Some(id) {
                     return;
                 }
-                if let Some(requests) = &p.requests {
-                    let _ = requests.try_send((p.position, p.paused, PlaybackMode::Transcode));
-                }
+                let mode = if track.burn_in { PlaybackMode::Transcode } else { p.base_mode.unwrap_or(PlaybackMode::Direct) };
+                p.queue_stream_request(p.position, p.paused, mode);
                 return;
             }
             if let Some(loaded) = p.subtitle_tracks.get(&id) {
@@ -565,9 +704,21 @@ impl Playback {
         }
     }
     pub fn seek_by(&self, delta: f64) {
-        if self.remote.is_some() || self.pending.is_some() {
-            self.seek(self.position + delta);
+        if self.is_transcoding() {
+            let base = self.pending_seek.get().unwrap_or(self.position);
+            let target = (base + delta).clamp(0.0, if self.duration > 0.5 { self.duration - 0.5 } else { self.duration.max(0.0) });
+            self.pending_seek.set(Some(target));
+            self.seek(target);
             return;
+        }
+        if let Some(end) = self.part_end {
+            let base = self.pending_seek.get().unwrap_or(self.position);
+            let target = (base + delta).clamp(0.0, if self.duration > 0.5 { self.duration - 0.5 } else { self.duration.max(0.0) });
+            if target < self.stream_offset || target >= end {
+                self.pending_seek.set(Some(target));
+                self.seek(target);
+                return;
+            }
         }
         if let Some(mpv) = &self.mpv {
             let _ = mpv.command(&["seek", &delta.to_string(), "relative"]);
@@ -581,9 +732,7 @@ impl Playback {
                 .map(|r| r.mode)
                 .or_else(|| self.pending.as_ref().map(|p| p.mode))
                 .unwrap_or(PlaybackMode::Direct);
-            if let Some(requests) = &self.requests {
-                let _ = requests.try_send((position, self.paused, mode));
-            }
+            self.queue_stream_request(position, self.paused, mode);
             return;
         }
         if let Some(mpv) = &self.mpv {
@@ -627,6 +776,89 @@ impl Playback {
         crate::prefs::update(|p| p.muted = !p.muted);
         self.set_string("mute", if crate::prefs::get().muted { "yes" } else { "no" });
     }
+    pub fn set_speed(&self, value: f64) {
+        self.set_number("speed", value.clamp(0.25, 4.0));
+    }
+    pub fn apply_playback_prefs(&self) {
+        let s = crate::prefs::get();
+        let hwdec = if s.hwdec.is_empty() { "auto-safe" } else { s.hwdec.as_str() };
+        self.set_string("hwdec", hwdec);
+        self.set_string("alang", &s.preferred_audio_lang);
+        self.set_string("slang", &s.preferred_sub_lang);
+        self.set_number("sub-scale", s.sub_scale.clamp(0.5, 2.5));
+        self.set_number("sub-pos", s.sub_pos.clamp(50, 100) as f64);
+    }
+    pub fn set_audio_delay(&self, delta: f64) {
+        let next = if delta == 0.0 { 0.0 } else { (self.number("audio-delay") + delta).clamp(-10.0, 10.0) };
+        self.set_number("audio-delay", next);
+    }
+    pub fn set_sub_delay(&self, delta: f64) {
+        let next = if delta == 0.0 { 0.0 } else { (self.number("sub-delay") + delta).clamp(-10.0, 10.0) };
+        self.set_number("sub-delay", next);
+    }
+    pub fn set_sub_scale(&self, delta: f64) {
+        let next = (crate::prefs::get().sub_scale + delta).clamp(0.5, 2.5);
+        crate::prefs::update(|p| p.sub_scale = next);
+        self.set_number("sub-scale", next);
+    }
+    pub fn set_sub_pos(&self, delta: i64) {
+        let next = (crate::prefs::get().sub_pos + delta).clamp(50, 100);
+        crate::prefs::update(|p| p.sub_pos = next);
+        self.set_number("sub-pos", next as f64);
+    }
+    pub fn stats_summary(&self) -> String {
+        let res = if self.dwidth > 0 && self.dheight > 0 {
+            format!("{}×{}", self.dwidth, self.dheight)
+        } else {
+            "—".into()
+        };
+        let vcodec = self.mpv.as_ref().and_then(|m| m.get_str("video-codec")).unwrap_or_else(|| "—".into());
+        let acodec = self.mpv.as_ref().and_then(|m| m.get_str("audio-codec-name")).unwrap_or_else(|| "—".into());
+        let fps = self.number("estimated-vf-fps");
+        let bitrate = self.number("video-bitrate") / 1_000_000.0;
+        let mode = if self.is_transcoding() { "Transcode" } else { "Direct Play" };
+        let speed = self.number("speed");
+        format!(
+            "Mode: {mode}\nVideo: {res} · {vcodec}{}\nAudio: {acodec} (delay {:+.1}s)\nSubtitles: delay {:+.1}s · scale {:.1}×\nSpeed: {speed:.2}×{}",
+            if fps > 1.0 { format!(" · {fps:.2} fps") } else { String::new() },
+            self.number("audio-delay"),
+            self.number("sub-delay"),
+            self.number("sub-scale"),
+            if bitrate > 0.1 { format!("\nBitrate: {bitrate:.1} Mbps") } else { String::new() },
+        )
+    }
+    pub fn markers(&self) -> Vec<nyx_media_model::Marker> {
+        if let Some(m) = self.media()
+            && !m.metadata.markers.is_empty()
+        {
+            return m.metadata.markers.clone();
+        }
+        let mut out = Vec::new();
+        let Some(chapters) = self.chapters.as_array() else { return out };
+        let dur_ms = (self.duration() * 1000.0).max(0.0) as u64;
+        for (i, ch) in chapters.iter().enumerate() {
+            let title = ch["title"].as_str().unwrap_or_default().to_lowercase();
+            let kind = if title.contains("intro") || title.contains("opening") || title == "op" || title.contains("recap") {
+                Some(nyx_media_model::MarkerKind::Intro)
+            } else if title.contains("credit") || title.contains("ending") || title == "ed" || title.contains("outro") {
+                Some(nyx_media_model::MarkerKind::Credits)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                let start_ms = (ch["time"].as_f64().unwrap_or_default().max(0.0) * 1000.0) as u64;
+                let end_ms = chapters
+                    .get(i + 1)
+                    .and_then(|next| next["time"].as_f64())
+                    .map(|t| (t.max(0.0) * 1000.0) as u64)
+                    .unwrap_or(dur_ms);
+                if end_ms > start_ms {
+                    out.push(nyx_media_model::Marker { kind: Some(kind), start_ms, end_ms });
+                }
+            }
+        }
+        out
+    }
     pub fn uses_server(&self, server: &nyx_media_model::ServerId) -> bool {
         self.remote.as_ref().is_some_and(|remote| remote.media.id.server == *server)
             || self.pending.as_ref().is_some_and(|plan| plan.item.id.server == *server)
@@ -654,10 +886,22 @@ impl Playback {
     }
     pub fn close(&mut self) {
         crate::playlists::clear_queue();
-        self.finish_remote();
+        crate::window::reset_up_next();
+        self.finish_remote(false);
         self.generation = self.generation.wrapping_add(1);
         self.pending = None;
+        self.pending_seek.set(None);
         self.resume_at = None;
+        self.initial_paused = false;
+        self.stream_offset = 0.0;
+        self.part_end = None;
+        self.burned_subtitle = None;
+        self.base_mode = None;
+        self.early_end_at = None;
+        self.up_next_offered = false;
+        self.paused = false;
+        self.buffering = false;
+        self.preferred_audio_id = None;
         self.requested_server = None;
         self.subtitles.clear();
         self.subtitle_tracks.clear();
@@ -669,16 +913,24 @@ impl Playback {
         video::clear();
         self.title.clear();
         self.loaded = false;
+        self.loaded_once = false;
         self.position = 0.0;
         self.duration = 0.0;
+        self.tracks = serde_json::Value::Null;
+        self.chapters = serde_json::Value::Null;
+        crate::inhibit::set_playing(false);
     }
     pub fn duration(&self) -> f64 {
         self.duration
     }
     pub fn shutdown(&mut self) {
-        self.finish_remote();
+        if let Some(remote) = &self.remote {
+            remote.closing.store(true, Ordering::Relaxed);
+        }
+        self.finish_remote(false);
         self.generation = self.generation.wrapping_add(1);
         self.pending = None;
+        crate::inhibit::set_playing(false);
         video::shutdown();
         if let Some(mpv) = self.mpv.take() {
             mpv.destroy_later();
@@ -708,6 +960,7 @@ struct Remote {
     mode: PlaybackMode,
     allow_transcode: bool,
     session: String,
+    closing: Arc<AtomicBool>,
     tx: std::sync::mpsc::Sender<(PlaybackProgress, MediaItem, i64)>,
     reported: Instant,
 }
@@ -724,6 +977,8 @@ impl Remote {
         let (errors, notices) = async_channel::unbounded::<Result<(MediaItem, i64), String>>();
         let reporting_client = client.clone();
         let cleanup_session = session.clone();
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker_closing = closing.clone();
         std::thread::spawn(move || {
             let mut warned = false;
             let cache = crate::servers::database().ok();
@@ -735,7 +990,7 @@ impl Remote {
                 let stopped = matches!(progress.state, PlaybackState::Stopped);
                 let id = progress.item.clone();
                 match reporting_client.timeline(progress) {
-                    Ok(()) if stopped => {
+                    Ok(()) if stopped && !worker_closing.load(Ordering::Relaxed) => {
                         // The provider owns completion thresholds and watched status.
                         if let Ok(mut confirmed) = reporting_client.detail(&id) {
                             if confirmed.library_id.is_empty() {
@@ -782,7 +1037,7 @@ impl Remote {
             // Keep the main loop alive until the final stop report has completed.
             hold.borrow_mut().take();
         });
-        Self { client, media: item, version, mode, allow_transcode, session, tx, reported: Instant::now() }
+        Self { client, media: item, version, mode, allow_transcode, session, closing, tx, reported: Instant::now() }
     }
     fn send(&mut self, state: PlaybackState, position: f64, duration: f64) {
         let revision = crate::servers::revision();

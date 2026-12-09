@@ -76,7 +76,9 @@ pub fn connection_state() -> crate::servers::ConnectionState {
     STATE.with(|s| {
         let s = s.borrow();
         let connected = s.client.is_some();
-        let message = if let Some(error) = &s.error {
+        let message = if !connected && s.error.as_deref() == Some("Server is offline") {
+            "Plex is offline · cached titles remain available".into()
+        } else if let Some(error) = &s.error {
             format!("Plex: {error}")
         } else if !s.skipped.is_empty() {
             format!("Plex connected · couldn't refresh {}", s.skipped.join(", "))
@@ -141,6 +143,11 @@ fn kind_of(library: &nyx_media_model::Library, item: &MediaItem) -> Option<usize
 fn counts(client: &Client, library: &nyx_media_model::Library) -> Result<Vec<u64>, ProviderError> {
     kinds(library).iter().map(|(kind, _)| client.count(&library.id, *kind)).collect()
 }
+struct IncrementalDelta {
+    changed: Vec<MediaItem>,
+    collections: Vec<MediaItem>,
+    counts: Vec<u64>,
+}
 /// What changed in `library` since `since`, without re-reading or rewriting unchanged
 /// rows in SQLite; None when something was removed and only a full fetch will do.
 fn incremental(
@@ -151,7 +158,7 @@ fn incremental(
     since: i64,
     cancelled: &AtomicBool,
     publish: &mut impl FnMut(Vec<MediaItem>) -> Result<(), ProviderError>,
-) -> Result<Option<(Vec<MediaItem>, Vec<MediaItem>, Vec<u64>)>, ProviderError> {
+) -> Result<Option<IncrementalDelta>, ProviderError> {
     let mut changed = Vec::new();
     for (kind, _) in kinds(library) {
         for field in [nyx_plex::ChangeField::Metadata, nyx_plex::ChangeField::Watched] {
@@ -172,12 +179,7 @@ fn incremental(
             }
         }
     }
-    // Collections are few; they're fetched whole.
-    let collections = match fetch(client, &library.id, true, false, false, cancelled, publish) {
-        Ok(collections) => collections,
-        Err(ProviderError::NotFound) => Vec::new(),
-        Err(e) => return Err(e),
-    };
+    let changed = crate::sync::dedup_changed(changed);
     let mut existing = cache
         .item_ids(client.server_id(), &library.id)
         .map_err(|_| ProviderError::Failed("Could not read the Plex library cache".into()))?;
@@ -193,10 +195,16 @@ fn incremental(
     if !crate::sync::nothing_removed(&marks.counts, &now, &added) {
         return Ok(None);
     }
+    // Collections are few; fetch only after confirming incremental sync is valid.
+    let collections = match fetch(client, &library.id, true, false, false, cancelled, publish) {
+        Ok(collections) => collections,
+        Err(ProviderError::NotFound) => Vec::new(),
+        Err(e) => return Err(e),
+    };
     if !changed.is_empty() {
         publish(changed.clone())?;
     }
-    Ok(Some((changed, collections, now)))
+    Ok(Some(IncrementalDelta { changed, collections, counts: now }))
 }
 /// Find the configured server through the account when its saved address no longer
 /// answers: the client, and its token saved for the new address. None without an
@@ -286,20 +294,30 @@ fn sync(full: bool) {
             if cancelled.load(Ordering::Relaxed) {
                 return Err(ProviderError::Failed("Refresh cancelled".into()));
             }
-            let saved =
-                credentials::load(&settings.address).and_then(|secret| Client::reconnect(&settings.address, secret, &client_id));
+            let saved = credentials::load(&settings.address)
+                .and_then(|secret| Client::reconnect(&settings.address, secret, &client_id))
+                .and_then(|c| {
+                    if *c.server_id() != settings.server {
+                        Err(ProviderError::Offline)
+                    } else {
+                        Ok(c)
+                    }
+                });
             let client = match saved {
                 Ok(client) => client,
-                // The server moved (a new address), or its token was replaced or isn't saved there.
+                // The server moved (a new address), its IP was reassigned, or its token was replaced.
                 Err(e @ (ProviderError::Offline | ProviderError::AuthenticationRequired)) => {
                     match rediscover(&settings, &client_id) {
                         Some(Ok(client)) => client,
+                        Some(Err(err @ ProviderError::AuthenticationRequired)) => return Err(err),
                         _ => return Err(e),
                     }
                 }
                 Err(e) => return Err(e),
             };
             let libraries = client.list_libraries()?;
+            let keep: Vec<&str> = libraries.iter().map(|l| l.id.as_str()).collect();
+            let _ = cache.prune_libraries(client.server_id(), &keep);
             publish(RefreshEvent::Ready(client.clone(), libraries.clone()))?;
             let continuing = client
                 .continue_page()
@@ -314,6 +332,7 @@ fn sync(full: bool) {
             let mut inc_changed = Vec::new();
             let mut inc_libraries = Vec::new();
             let mut inc_collections = Vec::new();
+            let mut skipped_libraries = Vec::new();
             let mut all = Vec::new();
             for library in &libraries {
                 let mut batch = |items| publish(RefreshEvent::Batch(items));
@@ -322,10 +341,13 @@ fn sync(full: bool) {
                 let loaded = (|| {
                     if let (crate::sync::Plan::Since(since), Some(marks)) =
                         (crate::sync::plan(marks.as_ref(), kinds(library).len(), sync_started, full), &marks)
-                        && let Some((changed, collections, counts)) =
-                            incremental(&client, &cache, library, marks, since, &cancelled, &mut batch)?
+                        && let Some(delta) = incremental(&client, &cache, library, marks, since, &cancelled, &mut batch)?
                     {
-                        return Ok(LibrarySync::Incremental { changed, collections, counts });
+                        return Ok(LibrarySync::Incremental {
+                            changed: delta.changed,
+                            collections: delta.collections,
+                            counts: delta.counts,
+                        });
                     }
                     let mut items = fetch(&client, &library.id, false, false, false, &cancelled, &mut batch)?;
                     match fetch(&client, &library.id, true, false, false, &cancelled, &mut batch) {
@@ -350,7 +372,9 @@ fn sync(full: bool) {
                     // One library failing keeps the others; its cached titles stay.
                     Err(e) => {
                         publish(RefreshEvent::Skipped(library.title.clone(), e.to_string()))?;
-                        if !all_incremental {
+                        if all_incremental {
+                            skipped_libraries.push(library.id.clone());
+                        } else {
                             all.extend(cache.items(client.server_id(), &library.id).unwrap_or_default());
                         }
                         continue;
@@ -358,15 +382,18 @@ fn sync(full: bool) {
                 };
                 match outcome {
                     LibrarySync::Incremental { changed, collections, counts } => {
-                        cache
-                            .patch_library_since(client.server_id(), &library.id, &changed, Some(&collections), started)
-                            .map_err(|_| ProviderError::Failed("Could not save the Plex library cache".into()))?;
                         let full_at = marks.map_or(sync_started, |m| m.full_at);
-                        let _ = cache.set_sync_marks(
-                            client.server_id(),
-                            &library.id,
-                            &nyx_media_cache::SyncMarks { synced_at: sync_started, full_at, counts },
-                        );
+                        let new_marks = nyx_media_cache::SyncMarks { synced_at: sync_started, full_at, counts };
+                        cache
+                            .patch_library_with_marks(
+                                client.server_id(),
+                                &library.id,
+                                &changed,
+                                Some(&collections),
+                                started,
+                                Some(&new_marks),
+                            )
+                            .map_err(|_| ProviderError::Failed("Could not save the Plex library cache".into()))?;
                         if all_incremental {
                             inc_changed.extend(changed);
                             inc_libraries.push(library.id.clone());
@@ -376,21 +403,18 @@ fn sync(full: bool) {
                         }
                     }
                     LibrarySync::Full { items, counts } => {
+                        let new_marks = nyx_media_cache::SyncMarks { synced_at: sync_started, full_at: sync_started, counts };
                         cache
-                            .replace_library_since(client.server_id(), &library.id, &items, started)
+                            .replace_library_with_marks(client.server_id(), &library.id, &items, started, Some(&new_marks))
                             .map_err(|_| ProviderError::Failed("Could not save the Plex library cache".into()))?;
-                        let _ = cache.set_sync_marks(
-                            client.server_id(),
-                            &library.id,
-                            &nyx_media_cache::SyncMarks { synced_at: sync_started, full_at: sync_started, counts },
-                        );
                         if all_incremental {
-                            for prev in &inc_libraries {
+                            for prev in inc_libraries.iter().chain(skipped_libraries.iter()) {
                                 all.extend(cache.items(client.server_id(), prev).unwrap_or_default());
                             }
                             inc_changed.clear();
                             inc_libraries.clear();
                             inc_collections.clear();
+                            skipped_libraries.clear();
                             all_incremental = false;
                         }
                         all.extend(items);
@@ -523,8 +547,13 @@ fn sync(full: bool) {
                                     Some((&libraries, collections)),
                                     started,
                                 );
+                                let mut extra = Vec::new();
                                 for item in continuing {
-                                    if let Some(existing) = state.catalog.items.iter_mut().find(|i| i.id == item.id) {
+                                    if state.catalog.watch.get(&item.id).is_some_and(|(rev, _)| *rev > started) {
+                                        continue;
+                                    }
+                                    if let Some(pos) = state.catalog.items.iter().position(|i| i.id == item.id) {
+                                        let existing = &mut state.catalog.items[pos];
                                         if item.watch.updated_at > existing.watch.updated_at
                                             || (item.watch.updated_at == existing.watch.updated_at
                                                 && item.watch.position_ms > existing.watch.position_ms)
@@ -533,9 +562,12 @@ fn sync(full: bool) {
                                             any = true;
                                         }
                                     } else {
-                                        state.catalog.merge(vec![item]);
-                                        any = true;
+                                        extra.push(item);
                                     }
+                                }
+                                if !extra.is_empty() {
+                                    state.catalog.merge(extra);
+                                    any = true;
                                 }
                                 any
                             });
@@ -592,6 +624,7 @@ pub fn disconnect() {
         move || {
             // Signed out of the account too; there may be none (a manual connection).
             let _ = credentials::delete_account();
+            let _ = database().map(|mut db| db.delete_server(&server));
             credentials::delete(&settings.address)
         },
         move |result| {
@@ -601,14 +634,18 @@ pub fn disconnect() {
             finish(generation);
             match result {
                 Ok(()) => {
-                    crate::window::stop_server(&server);
+                    crate::window::stop_server(&settings.server);
                     prefs::update(|p| p.plex = None);
+                    window::update_servers();
                     STATE.with(|s| {
                         let mut s = s.borrow_mut();
-                        s.items.clear();
-                        s.watch.clear();
+                        s.catalog = crate::servers::Catalog::default();
                         s.client = None;
+                        s.error = None;
+                        s.skipped.clear();
                     });
+                    crate::playlists::on_connection_changed();
+                    crate::settings::refresh_if_open();
                     window::status("Plex disconnected");
                     crate::library::refresh();
                 }
@@ -764,6 +801,26 @@ fn connected(ui: std::rc::Rc<LoginUi>, result: ConnectionResult) {
     }
     match result {
         Ok((client, libraries)) => {
+            let old = prefs::get().plex;
+            if let Some(old) = old
+                && old.server != *client.server_id()
+            {
+                crate::window::stop_server(&old.server);
+                let old_addr = old.address;
+                let old_server = old.server;
+                std::thread::spawn(move || {
+                    let _ = credentials::delete(&old_addr);
+                    if let Ok(mut db) = database() {
+                        let _ = db.delete_server(&old_server);
+                    }
+                });
+                STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.catalog = crate::servers::Catalog::default();
+                    s.error = None;
+                    s.skipped.clear();
+                });
+            }
             prefs::update(|p| {
                 p.plex = Some(PlexSettings {
                     address: client.address(),
@@ -777,6 +834,8 @@ fn connected(ui: std::rc::Rc<LoginUi>, result: ConnectionResult) {
                 dialog.close();
             }
             nyx_ui::settings_card::close();
+            crate::playlists::on_connection_changed();
+            window::update_servers();
             refresh();
         }
         Err(error) => ui.busy(false, &error.to_string()),

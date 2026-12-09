@@ -41,7 +41,9 @@ thread_local! {
     /// The last message, until it's been on screen long enough to give way to the summary.
     static MESSAGE: RefCell<Option<(String, std::time::Instant)>> = const { RefCell::new(None) };
     static MESSAGE_TIMER: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
+    static SERVER_DOTS: RefCell<Vec<ServerDot>> = const { RefCell::new(Vec::new()) };
 }
+type ServerDot = (nyx_media_model::ProviderKind, String, glib::WeakRef<gtk::Box>, glib::WeakRef<gtk::Button>);
 /// How long a message stays at the sidebar's foot before the servers' summary returns.
 const MESSAGE_SECS: u64 = 6;
 pub fn is_closing() -> bool {
@@ -62,10 +64,21 @@ pub fn status(text: &str) {
     let timer = glib::timeout_add_seconds_local_once(MESSAGE_SECS as u32, || {
         MESSAGE_TIMER.with(|t| t.borrow_mut().take());
         MESSAGE.with(|m| m.borrow_mut().take());
-        update_servers();
+        update_status();
     });
     MESSAGE_TIMER.with(|t| *t.borrow_mut() = Some(timer));
-    update_servers();
+    update_status();
+    if !text.trim().is_empty() {
+        UI.with(|u| {
+            if let Some(u) = u.borrow().as_ref() {
+                let sidebar_hidden =
+                    u.nav.has_css_class("compact") || !u.nav.is_visible() || u.window.is_fullscreen() || page() == "playing";
+                if sidebar_hidden {
+                    nyx_ui::toast::show(&u.overlay, text);
+                }
+            }
+        });
+    }
 }
 
 /// Titles in each part of the library, for the sidebar.
@@ -92,30 +105,19 @@ pub fn set_counts(counts: Counts) {
             }
         }
     });
-    update_servers();
-}
-/// "1,204".
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+    update_status();
 }
 /// The servers card: a row per server with its state as a dot, then what's going on.
 pub fn update_servers() {
-    let Some((rows, icon, label, compact)) = UI.with(|u| {
-        u.borrow().as_ref().map(|u| (u.servers.clone(), u.status_icon.clone(), u.status.clone(), u.nav.has_css_class("compact")))
+    let Some((rows, compact)) = UI.with(|u| {
+        u.borrow().as_ref().map(|u| (u.servers.clone(), u.nav.has_css_class("compact")))
     }) else {
         return;
     };
     while let Some(child) = rows.first_child() {
         rows.remove(&child);
     }
+    SERVER_DOTS.with(|d| d.borrow_mut().clear());
     let p = prefs::get();
     let states = crate::servers::connection_states();
     let configured: Vec<(nyx_media_model::ProviderKind, String)> = p
@@ -123,11 +125,17 @@ pub fn update_servers() {
         .map(|s| (nyx_media_model::ProviderKind::Plex, s.name))
         .into_iter()
         .chain(p.jellyfin.map(|s| (nyx_media_model::ProviderKind::Jellyfin, s.name)))
+        .chain(p.seerr.map(|s| (nyx_media_model::ProviderKind::Seerr, s.display_name.unwrap_or(s.address))))
         .collect();
-    for provider in [nyx_media_model::ProviderKind::Plex, nyx_media_model::ProviderKind::Jellyfin] {
+    for provider in [
+        nyx_media_model::ProviderKind::Plex,
+        nyx_media_model::ProviderKind::Jellyfin,
+        nyx_media_model::ProviderKind::Seerr,
+    ] {
         let name = match provider {
             nyx_media_model::ProviderKind::Plex => "Plex",
             nyx_media_model::ProviderKind::Jellyfin => "Jellyfin",
+            nyx_media_model::ProviderKind::Seerr => "Seerr",
         };
         let row = gtk::Button::new();
         row.add_css_class("theater-server");
@@ -161,9 +169,11 @@ pub fn update_servers() {
             content.append(&dot);
             let message = state.map(|s| s.message.clone()).unwrap_or_default();
             row.set_tooltip_text(Some(&format!("{server} · {message}")));
+            SERVER_DOTS.with(|d| d.borrow_mut().push((provider, server.clone(), dot.downgrade(), row.downgrade())));
             row.connect_clicked(move |_| match provider {
                 nyx_media_model::ProviderKind::Plex => crate::plex::refresh(),
                 nyx_media_model::ProviderKind::Jellyfin => crate::jellyfin::refresh(),
+                nyx_media_model::ProviderKind::Seerr => crate::seerr::refresh(),
             });
         } else {
             if compact {
@@ -178,6 +188,7 @@ pub fn update_servers() {
             row.connect_clicked(move |_| match provider {
                 nyx_media_model::ProviderKind::Plex => crate::plex::connect_dialog(),
                 nyx_media_model::ProviderKind::Jellyfin => crate::jellyfin::connect_dialog(),
+                nyx_media_model::ProviderKind::Seerr => crate::seerr::connect_dialog(),
             });
         }
         if compact {
@@ -186,11 +197,55 @@ pub fn update_servers() {
         row.set_child(Some(&content));
         rows.append(&row);
     }
+    nyx_ui::sidebar::set_compact(&rows, compact);
+    if let Some(foot) = rows.next_sibling() {
+        foot.set_halign(if compact { gtk::Align::Center } else { gtk::Align::Fill });
+    }
+    update_status();
+}
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+pub fn update_status() {
+    let Some((icon, label)) = UI.with(|u| u.borrow().as_ref().map(|u| (u.status_icon.clone(), u.status.clone()))) else {
+        return;
+    };
+    let p = prefs::get();
+    let states = crate::servers::connection_states();
+    SERVER_DOTS.with(|dots| {
+        for (provider, server, dot_w, row_w) in dots.borrow().iter() {
+            let state = states.iter().find(|s| s.provider == *provider);
+            if let Some(dot) = dot_w.upgrade() {
+                for class in ["ok", "busy", "off"] {
+                    dot.remove_css_class(class);
+                }
+                dot.add_css_class(match state {
+                    Some(s) if s.busy => "busy",
+                    Some(s) if s.connected && !s.message.contains("couldn't") => "ok",
+                    Some(s) if s.connected => "busy",
+                    _ => "off",
+                });
+            }
+            if let Some(row) = row_w.upgrade() {
+                let message = state.map(|s| s.message.clone()).unwrap_or_default();
+                row.set_tooltip_text(Some(&format!("{server} · {message}")));
+            }
+        }
+    });
+    let configured_count = usize::from(p.plex.is_some()) + usize::from(p.jellyfin.is_some()) + usize::from(p.seerr.is_some());
     let busy = states.iter().any(|s| s.busy);
     let trouble = states.iter().find(|s| !s.connected && !s.busy);
     let message = MESSAGE.with(|m| m.borrow().clone()).map(|(text, _)| text);
     let titles = COUNTS.with(|c| c.get());
-    let summary = if configured.is_empty() {
+    let summary = if configured_count == 0 {
         "No servers connected".to_owned()
     } else if let Some(state) = trouble {
         state.message.clone()
@@ -205,7 +260,7 @@ pub fn update_servers() {
     for class in ["ok", "warn", "busy"] {
         icon.remove_css_class(class);
     }
-    let (name, class) = if configured.is_empty() || trouble.is_some() {
+    let (name, class) = if configured_count == 0 || trouble.is_some() {
         ("dialog-warning-symbolic", "warn")
     } else if busy {
         ("content-loading-symbolic", "busy")
@@ -214,10 +269,6 @@ pub fn update_servers() {
     };
     icon.set_icon_name(Some(name));
     icon.add_css_class(class);
-    nyx_ui::sidebar::set_compact(&rows, compact);
-    if let Some(foot) = rows.next_sibling() {
-        foot.set_halign(if compact { gtk::Align::Center } else { gtk::Align::Fill });
-    }
 }
 /// One playlist in the sidebar: its id, name, count and where it comes from.
 pub struct PlaylistRow {
@@ -235,6 +286,7 @@ pub fn set_playlists(lists: Vec<PlaylistRow>) {
     while let Some(child) = rows.first_child() {
         rows.remove(&child);
     }
+    SERVER_DOTS.with(|d| d.borrow_mut().clear());
     if lists.is_empty() {
         let (button, _) = nav_row("theater-playlist-symbolic", "All playlists", None);
         button.set_widget_name("playlists");
@@ -440,8 +492,17 @@ fn remove_card(card: &gtk::Box) {
 }
 
 pub fn build(app: &gtk::Application) {
+    CLOSING.with(|c| c.set(false));
+    MESSAGE.with(|m| m.borrow_mut().take());
+    if let Some(timer) = MESSAGE_TIMER.with(|t| t.borrow_mut().take()) {
+        timer.remove();
+    }
+    reset_up_next();
+    NAV_HISTORY.with(|h| h.borrow_mut().clear());
+    NAV_FORWARD.with(|h| h.borrow_mut().clear());
+    crate::artwork::reset();
     let window =
-        gtk::ApplicationWindow::builder().application(app).title("Theater").default_width(1120).default_height(800).build();
+        gtk::ApplicationWindow::builder().application(app).title("Theater").default_width(1280).default_height(800).build();
     window.add_css_class("theater-window");
     window.add_css_class("playback-window");
     window.set_icon_name(Some("io.github.design_nexus.nyx.Theater"));
@@ -466,6 +527,8 @@ pub fn build(app: &gtk::Application) {
     for (id, title, icon) in [
         ("home", "Home", "go-home-symbolic"),
         ("discover", "Discover", "theater-compass-symbolic"),
+        ("watchlist", "My list", "theater-bookmark-symbolic"),
+        ("upcoming", "Upcoming", "theater-calendar-symbolic"),
         ("movies", "Movies", "theater-film-symbolic"),
         ("tv", "TV shows", "tv-symbolic"),
         ("collections", "Collections", "theater-layers-symbolic"),
@@ -476,8 +539,7 @@ pub fn build(app: &gtk::Application) {
             _ => {}
         }
         let (button, content) = nav_row(icon, title, None);
-        if id != "home"
-            && id != "discover"
+        if matches!(id, "movies" | "tv" | "collections")
             && let Some(readout) = content.last_child().and_downcast::<gtk::Label>()
         {
             counts.push((id, readout));
@@ -511,8 +573,8 @@ pub fn build(app: &gtk::Application) {
     search.set_placeholder_text(Some("Search movies and shows"));
     search.update_property(&[gtk::accessible::Property::Label("Search the library")]);
     search.add_css_class("bar-search");
-    search.set_width_chars(30);
-    search.set_max_width_chars(40);
+    search.set_width_chars(18);
+    search.set_max_width_chars(22);
     // Typing starts from the page you were on, so its search (movies, playlists…) applies.
     let focus = gtk::EventControllerFocus::new();
     focus.connect_enter(|_| set_search_origin());
@@ -576,6 +638,7 @@ pub fn build(app: &gtk::Application) {
     back_button.connect_clicked(|_| back());
     header.start.append(&back_button);
     let search_box = gtk::Overlay::new();
+    search_box.set_halign(gtk::Align::Center);
     search_box.set_child(Some(&search));
     let hint = widgets::label("Ctrl F", "key-hint");
     hint.set_halign(gtk::Align::End);
@@ -584,14 +647,9 @@ pub fn build(app: &gtk::Application) {
     hint.set_can_target(false);
     search_box.add_overlay(&hint);
     search.connect_changed(move |s| hint.set_visible(s.text().is_empty()));
+    header.center.set_halign(gtk::Align::Center);
     header.center.append(&search_box);
     let bar = header.end.clone();
-    let open = widgets::labeled_button("folder-symbolic", "Open video");
-    open.add_css_class("header-action");
-    open.set_valign(gtk::Align::Center);
-    open.set_tooltip_text(Some("Open a video file (Ctrl+O)"));
-    open.connect_clicked(|_| open_file());
-    bar.append(&open);
     bar.append(&chrome::settings_button(settings::open));
     let frame = Rc::new(nyx_ui::frame::AppFrame::new(&header.root));
     frame.set_sidebar(&nav);
@@ -620,8 +678,16 @@ pub fn build(app: &gtk::Application) {
     overlay.add_overlay(&probe);
     overlay.set_measure_overlay(&probe, false);
     crate::mini_player::build(&overlay, &player);
-    probe.connect_resize(|_, _, _| {
-        glib::idle_add_local_once(apply_width);
+    let resize_queued = Rc::new(std::cell::Cell::new(false));
+    let rq = resize_queued.clone();
+    probe.connect_resize(move |_, _, _| {
+        if !rq.replace(true) {
+            let rq = rq.clone();
+            glib::idle_add_local_once(move || {
+                rq.set(false);
+                apply_width();
+            });
+        }
     });
     window.connect_default_width_notify(|_| apply_width());
     window.connect_realize(|_| apply_width());
@@ -629,20 +695,74 @@ pub fn build(app: &gtk::Application) {
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(|_, key, _, mods| {
         let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
-        if key == gdk::Key::space
-            && !mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK)
-        {
-            if typing() {
+        let any_mod = mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
+        if key == gdk::Key::space && !any_mod {
+            let interactive_focus = UI.with(|u| {
+                u.borrow().as_ref().and_then(|u| gtk::prelude::GtkWindowExt::focus(&u.window)).is_some_and(|w| {
+                    w.is::<gtk::Editable>()
+                        || w.is::<gtk::Text>()
+                        || w.is::<gtk::TextView>()
+                        || w.is::<gtk::Button>()
+                        || w.is::<gtk::Switch>()
+                        || w.is::<gtk::MenuButton>()
+                        || w.is::<gtk::ToggleButton>()
+                        || w.is::<gtk::DropDown>()
+                        || w.is::<gtk::Scale>()
+                        || w.ancestor(gtk::Entry::static_type()).is_some()
+                })
+            });
+            if interactive_focus || typing() {
                 return glib::Propagation::Proceed;
             }
-            UI.with(|u| {
+            let handled = UI.with(|u| {
                 if let Some(u) = u.borrow().as_ref()
                     && u.player.borrow().has_video()
                 {
                     u.player.borrow().toggle();
+                    true
+                } else {
+                    false
                 }
             });
-            return glib::Propagation::Stop;
+            return if handled { glib::Propagation::Stop } else { glib::Propagation::Proceed };
+        }
+        if !any_mod && !typing() {
+            match key.to_unicode().map(|c| c.to_ascii_lowercase()) {
+                Some('f') if has_video() => {
+                    toggle_fullscreen();
+                    return glib::Propagation::Stop;
+                }
+                Some('m') => {
+                    UI.with(|u| {
+                        if let Some(u) = u.borrow().as_ref() {
+                            u.player.borrow().toggle_mute();
+                        }
+                    });
+                    return glib::Propagation::Stop;
+                }
+                Some('s') if page() == "playing" => {
+                    crate::now_playing::trigger_skip();
+                    return glib::Propagation::Stop;
+                }
+                Some('i') if page() == "playing" => {
+                    crate::now_playing::toggle_stats();
+                    return glib::Propagation::Stop;
+                }
+                _ => {}
+            }
+        }
+        if !any_mod && !typing() && !settings_card::is_open() && page() != "playing" {
+            match key {
+                gdk::Key::Home => {
+                    crate::library::scroll_edge(true);
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::End => {
+                    crate::library::scroll_edge(false);
+                    return glib::Propagation::Stop;
+                }
+                _ => {}
+            }
         }
         match key {
             gdk::Key::f | gdk::Key::F if ctrl => show_search(),
@@ -651,20 +771,14 @@ pub fn build(app: &gtk::Application) {
             gdk::Key::F1 => show_shortcuts(),
             gdk::Key::Left if mods.contains(gdk::ModifierType::ALT_MASK) => back(),
             gdk::Key::Right if mods.contains(gdk::ModifierType::ALT_MASK) => forward(),
-            gdk::Key::Escape if self::window().is_some_and(|w| w.is_fullscreen()) => leave_fullscreen(),
-            // Full screen is for the player; with nothing loaded there's nothing to show.
-            gdk::Key::f if !ctrl && !typing() && has_video() => toggle_fullscreen(),
-            gdk::Key::m if !ctrl && !typing() => UI.with(|u| {
-                if let Some(u) = u.borrow().as_ref() {
-                    u.player.borrow().toggle_mute();
-                }
-            }),
             gdk::Key::Escape if settings_card::is_open() => settings_card::escape(),
+            gdk::Key::Escape if self::window().is_some_and(|w| w.is_fullscreen()) => leave_fullscreen(),
             gdk::Key::Escape if search_focused() => {
                 hide_search();
                 drop_search_focus();
             }
             gdk::Key::Escape if UI.with(|u| u.borrow().as_ref().is_some_and(|u| !u.search.text().is_empty())) => hide_search(),
+            gdk::Key::Escape => back(),
             gdk::Key::Left | gdk::Key::Right if !ctrl => {
                 let handled = UI.with(|u| {
                     if let Some(u) = u.borrow().as_ref() {
@@ -732,6 +846,10 @@ pub fn build(app: &gtk::Application) {
     let p = player.clone();
     window.connect_close_request(move |_| {
         CLOSING.with(|c| c.set(true));
+        if let Some(timer) = MESSAGE_TIMER.with(|t| t.borrow_mut().take()) {
+            timer.remove();
+        }
+        reset_up_next();
         crate::inhibit::shutdown();
         crate::library::cancel();
         crate::playlists::cancel();
@@ -873,7 +991,9 @@ pub fn page() -> String {
     })
 }
 pub fn navigate(id: &str) {
-    if id != "search" && (page() == "search" || UI.with(|u| u.borrow().as_ref().is_some_and(|u| !u.search.text().is_empty()))) {
+    if !matches!(id, "search" | "details")
+        && (page() == "search" || UI.with(|u| u.borrow().as_ref().is_some_and(|u| !u.search.text().is_empty())))
+    {
         hide_search();
     }
     NAV_FORWARD.with(|h| h.borrow_mut().clear());
@@ -893,6 +1013,7 @@ pub fn navigate(id: &str) {
 }
 fn navigate_inner(id: &str) {
     if id != "playing" {
+        leave_fullscreen();
         crate::library::refresh_watch();
     }
     show_page(id);
@@ -1000,11 +1121,12 @@ fn apply_width() {
             settings_card::fit(&u.window);
             // Existing page padding narrows with the allocated window size too.
             for page in u.stack.pages().iter::<gtk::StackPage>().flatten() {
-                if let Some(body) = page.child().downcast_ref::<gtk::ScrolledWindow>().and_then(|s| s.child()) {
+                if let Some(child) = page.child().downcast_ref::<gtk::ScrolledWindow>().and_then(|s| s.child()) {
+                    let target = child.downcast_ref::<gtk::Viewport>().and_then(|v| v.child()).unwrap_or(child);
                     if width < 980 {
-                        body.add_css_class("narrow");
+                        target.add_css_class("narrow");
                     } else {
-                        body.remove_css_class("narrow");
+                        target.remove_css_class("narrow");
                     }
                 }
             }
@@ -1136,6 +1258,7 @@ pub fn control(action: &str, seconds: f64) -> Result<(), String> {
         "back" => player.borrow().seek_by(-seconds),
         "stop" => {
             player.borrow_mut().close();
+            leave_fullscreen();
             back();
         }
         _ => return Err(format!("unknown action {action}")),

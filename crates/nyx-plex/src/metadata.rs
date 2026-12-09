@@ -18,7 +18,9 @@ pub fn parse(v: &Value, server: &ServerId, library: &str) -> Metadata {
         collections: tags(v, "Collection"),
         season_count: v["childCount"].as_u64().and_then(|n| n.try_into().ok()),
         episode_count: v["leafCount"].as_u64().and_then(|n| n.try_into().ok()),
-        unwatched_episodes: v["leafCount"].as_u64().map(|n| n.saturating_sub(v["viewedLeafCount"].as_u64().unwrap_or(0)) as u32),
+        unwatched_episodes: v["leafCount"]
+            .as_u64()
+            .and_then(|n| n.saturating_sub(v["viewedLeafCount"].as_u64().unwrap_or(0)).try_into().ok()),
         ..Default::default()
     };
     for (field, department) in [("Role", "Cast"), ("Director", "Directing"), ("Writer", "Writing"), ("Producer", "Production")] {
@@ -28,7 +30,8 @@ pub fn parse(v: &Value, server: &ServerId, library: &str) -> Metadata {
                     name,
                     role: text(&p["role"]).unwrap_or_else(|| department.into()),
                     department: department.into(),
-                    photo: text(&p["thumb"]).filter(|s| (s.starts_with("/library/") && !s.contains('?')) || public_image(s)),
+                    photo: text(&p["thumb"])
+                        .filter(|s| (s.starts_with("/library/") && super::relative_key(s)) || public_image(s)),
                     ..Default::default()
                 });
             }
@@ -55,7 +58,7 @@ pub fn parse(v: &Value, server: &ServerId, library: &str) -> Metadata {
                     .into_iter()
                     .flatten()
                     .filter_map(|g| g["id"].as_str()?.strip_prefix("imdb://"))
-                    .find(|id| id.starts_with("tt") && id[2..].chars().all(|c| c.is_ascii_digit()))
+                    .find(|id| id.starts_with("tt") && id.len() > 2 && id[2..].chars().all(|c| c.is_ascii_digit()))
                     .map(|id| format!("https://www.imdb.com/title/{id}/"))
             } else {
                 None
@@ -82,20 +85,55 @@ pub fn parse(v: &Value, server: &ServerId, library: &str) -> Metadata {
         };
         if let (Some(source), Some(n)) = (source, r["value"].as_f64().filter(|n| n.is_finite() && *n >= 0.0 && *n <= 10.0)) {
             let percent = source.starts_with("rt_");
+            let url = if source == "imdb" {
+                v["Guid"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|g| g["id"].as_str()?.strip_prefix("imdb://"))
+                    .find(|id| id.starts_with("tt") && id.len() > 2 && id[2..].chars().all(|c| c.is_ascii_digit()))
+                    .map(|id| format!("https://www.imdb.com/title/{id}/"))
+            } else {
+                None
+            };
             let rating = Rating {
                 source: source.into(),
                 value: (n * if percent { 1000.0 } else { 100.0 }).round() as u32,
                 scale: if percent { 10000 } else { 1000 },
                 votes: r["votes"].as_u64(),
+                url,
                 ..Default::default()
             };
             if let Some(existing) = m.ratings.iter_mut().find(|r| r.source == source) {
+                let preserved_url = existing.url.clone();
                 *existing = rating;
+                if existing.url.is_none() {
+                    existing.url = preserved_url;
+                }
             } else {
                 m.ratings.push(rating);
             }
         }
     }
+    m.markers = v["Marker"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|mk| {
+            let kind = match mk["type"].as_str()? {
+                "intro" => nyx_media_model::MarkerKind::Intro,
+                "credits" => nyx_media_model::MarkerKind::Credits,
+                _ => return None,
+            };
+            let start_ms = mk["startTimeOffset"].as_u64()?;
+            let end_ms = mk["endTimeOffset"].as_u64()?;
+            (end_ms > start_ms).then_some(nyx_media_model::Marker {
+                kind: Some(kind),
+                start_ms,
+                end_ms,
+            })
+        })
+        .collect();
     m.provider_trailers = v["Extras"]["Metadata"]
         .as_array()
         .into_iter()
@@ -114,7 +152,7 @@ pub fn technical(v: &Value) -> Technical {
     let mut t = Technical::default();
     if let Some(video) = video {
         t.hdr = Some(
-            if video["DOVIPresent"].as_bool() == Some(true) || video["DOVIProfile"].as_u64().is_some_and(|n| n > 0) {
+            if super::flag(&video["DOVIPresent"]) || video["DOVIProfile"].as_u64().is_some_and(|n| n > 0) {
                 "Dolby Vision"
             } else if video["colorTrc"].as_str().is_some_and(|s| matches!(s, "smpte2084" | "arib-std-b67"))
                 || video["displayTitle"].as_str().is_some_and(|s| s.contains("HDR"))

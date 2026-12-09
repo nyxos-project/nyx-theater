@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub struct Prefs {
     pub plex: Option<PlexSettings>,
     pub jellyfin: Option<JellyfinSettings>,
+    pub seerr: Option<SeerrSettings>,
+    pub seerr_prompt_dismissed: bool,
     pub client_id: String,
     pub mode: ThemeMode,
     pub theme: String,
@@ -36,12 +38,29 @@ pub struct Prefs {
     pub auto_subtitles: bool,
     /// Touchpad seeking goes the other way (for natural scrolling).
     pub swipe_reverse: bool,
+    pub hwdec: String,
+    pub preferred_audio_lang: String,
+    pub preferred_sub_lang: String,
+    pub skip_intro_mode: String,
+    pub skip_intro_delay_secs: u32,
+    pub skip_credits_mode: String,
+    pub skip_credits_delay_secs: u32,
+    pub sub_scale: f64,
+    pub sub_pos: i64,
+    pub auto_collections_franchises: bool,
+    pub auto_collections_directors: bool,
+    pub auto_collections_decades: bool,
+    pub auto_collections_quality: bool,
+    pub auto_collections_seasonal: bool,
+    pub seerr_notified_fulfilled: Vec<u64>,
 }
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             plex: None,
             jellyfin: None,
+            seerr: None,
+            seerr_prompt_dismissed: false,
             client_id: String::new(),
             mode: ThemeMode::Omarchy,
             theme: "tokyo-night".into(),
@@ -69,6 +88,21 @@ impl Default for Prefs {
             up_next_seconds: 10,
             auto_subtitles: false,
             swipe_reverse: false,
+            hwdec: "auto-safe".into(),
+            preferred_audio_lang: String::new(),
+            preferred_sub_lang: String::new(),
+            skip_intro_mode: "button".into(),
+            skip_intro_delay_secs: 3,
+            skip_credits_mode: "button".into(),
+            skip_credits_delay_secs: 5,
+            sub_scale: 1.0,
+            sub_pos: 100,
+            auto_collections_franchises: true,
+            auto_collections_directors: true,
+            auto_collections_decades: false,
+            auto_collections_quality: true,
+            auto_collections_seasonal: true,
+            seerr_notified_fulfilled: Vec::new(),
         }
     }
 }
@@ -89,6 +123,24 @@ pub struct JellyfinSettings {
     pub server: nyx_media_model::ServerId,
     pub libraries: Vec<nyx_media_model::Library>,
     pub user_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SeerrSettings {
+    pub address: String,
+    pub auth_mode: nyx_seerr::SeerrAuthMode,
+    pub server: nyx_media_model::ServerId,
+    pub user_id: Option<u64>,
+    pub display_name: Option<String>,
+    pub permissions: u64,
+    pub server_version: Option<String>,
+}
+
+pub fn sanitized_volume(v: f64) -> f64 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }
+}
+pub fn sanitized_up_next_seconds(s: u32) -> u32 {
+    s.min(30)
 }
 
 #[cfg(test)]
@@ -119,11 +171,23 @@ pub fn metadata_config() -> crate::metadata::Config {
 }
 pub fn browse_state(page: &str) -> crate::browse::State {
     let p = get();
-    p.browse.get(page).cloned().unwrap_or_else(|| crate::browse::State {
-        source: p.library_filter,
-        sort: p.library_sort.clone(),
-        descending: p.library_sort == "newest" || p.library_sort == "year",
-        ..Default::default()
+    p.browse.get(page).cloned().unwrap_or_else(|| match page {
+        "search" => crate::browse::State {
+            sort: "relevance".into(),
+            descending: false,
+            ..Default::default()
+        },
+        "collections" => crate::browse::State {
+            sort: "title".into(),
+            descending: false,
+            ..Default::default()
+        },
+        _ => crate::browse::State {
+            source: p.library_filter,
+            sort: p.library_sort.clone(),
+            descending: crate::browse::default_descending(&p.library_sort),
+            ..Default::default()
+        },
     })
 }
 

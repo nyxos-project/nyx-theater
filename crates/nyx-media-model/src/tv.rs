@@ -1,11 +1,30 @@
 //! Presentation metadata uses season/show art, never episode thumbnails.
 use crate::*;
 use std::collections::HashMap;
+struct TvMeta {
+    kind: MediaKind,
+    title: String,
+    poster: Option<String>,
+    unwatched_episodes: Option<u32>,
+    episode_count: Option<u32>,
+}
+
 pub fn enrich(items: &mut [MediaItem]) {
-    let context: HashMap<_, _> = items
+    let context: HashMap<ItemId, TvMeta> = items
         .iter()
         .filter(|i| matches!(i.kind, MediaKind::Series | MediaKind::Season))
-        .map(|i| (i.id.clone(), i.clone()))
+        .map(|i| {
+            (
+                i.id.clone(),
+                TvMeta {
+                    kind: i.kind,
+                    title: i.title.clone(),
+                    poster: i.poster.clone(),
+                    unwatched_episodes: i.metadata.unwatched_episodes,
+                    episode_count: i.tv.episode_count,
+                },
+            )
+        })
         .collect();
     for item in items {
         if !matches!(item.kind, MediaKind::Episode | MediaKind::Season) {
@@ -14,15 +33,15 @@ pub fn enrich(items: &mut [MediaItem]) {
         let series = item.series.as_ref().and_then(|id| context.get(id));
         if let Some(series) = series {
             item.tv.series_title = Some(series.title.clone());
-            item.tv.unwatched_episodes = series.metadata.unwatched_episodes;
+            item.tv.unwatched_episodes = series.unwatched_episodes;
             item.tv.series_poster = series.poster.clone().or(item.tv.series_poster.take());
         }
         if item.kind == MediaKind::Episode
             && let Some(season) = item.parent.as_ref().and_then(|id| context.get(id)).filter(|i| i.kind == MediaKind::Season)
         {
             item.tv.season_poster = season.poster.clone().or(item.tv.season_poster.take());
-            item.tv.episode_count = season.tv.episode_count;
-            item.tv.unwatched_episodes = item.tv.unwatched_episodes.or(season.metadata.unwatched_episodes);
+            item.tv.episode_count = season.episode_count;
+            item.tv.unwatched_episodes = item.tv.unwatched_episodes.or(season.unwatched_episodes);
         }
     }
 }
@@ -108,6 +127,9 @@ pub fn recently_added_shows(episodes: &[MediaItem], items: &[MediaItem]) -> Vec<
         show.added_at = newest;
         let mut seasons: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
         for episode in episodes {
+            if newest.is_some() && episode.added_at.is_none() {
+                continue;
+            }
             if newest.zip(episode.added_at).is_some_and(|(latest, added)| latest.saturating_sub(added) > 86400) {
                 continue;
             }
@@ -121,7 +143,7 @@ pub fn recently_added_shows(episodes: &[MediaItem], items: &[MediaItem]) -> Vec<
                 numbers.sort_unstable();
                 numbers.dedup();
                 let runs = numbers.into_iter().fold(Vec::<(u32, u32)>::new(), |mut runs, n| {
-                    if let Some(last) = runs.last_mut().filter(|(_, end)| *end + 1 == n) {
+                    if let Some(last) = runs.last_mut().filter(|(_, end)| end.checked_add(1) == Some(n)) {
                         last.1 = n;
                     } else {
                         runs.push((n, n));

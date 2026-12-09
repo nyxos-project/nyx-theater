@@ -9,14 +9,46 @@ use std::{
     collections::HashMap,
     rc::Rc,
 };
+#[derive(Clone)]
+struct GridPage {
+    root: gtk::Overlay,
+    store: gio::ListStore,
+    view: gtk::GridView,
+    list: gtk::ListView,
+    scroll: gtk::ScrolledWindow,
+    list_scroll: gtk::ScrolledWindow,
+    stack: gtk::Stack,
+    view_toggle: gtk::Button,
+    alpha: crate::alpha_rail::AlphaRail,
+    jump_top: gtk::Button,
+    empty_label: gtk::Label,
+    empty_clear: gtk::Button,
+    list_key: String,
+    scroll_top_pending: Rc<Cell<bool>>,
+}
+
+impl GridPage {
+    fn active_scroll(&self) -> &gtk::ScrolledWindow {
+        if self.stack.visible_child_name().as_deref() == Some("list") {
+            &self.list_scroll
+        } else {
+            &self.scroll
+        }
+    }
+}
+
 struct Ui {
-    grids: HashMap<&'static str, gio::ListStore>,
+    grids: HashMap<&'static str, GridPage>,
     details: widgets::Page,
+    details_stack: gtk::Stack,
+    collection_page: gtk::Box,
+    watchlist_page: widgets::Page,
+    upcoming_page: widgets::Page,
     filter: String,
     sort: String,
     query: String,
     search_scope: String,
-    filters: Vec<gtk::DropDown>,
+    filters: HashMap<&'static str, gtk::DropDown>,
     worker: crate::catalog::Worker,
     generation: u64,
     page: String,
@@ -26,8 +58,20 @@ struct Ui {
     server_scope: String,
     home_data: crate::catalog::Home,
     home_parts: Vec<gtk::Box>,
+    home_scroll: gtk::ScrolledWindow,
+    discover_scroll: gtk::ScrolledWindow,
+    discover_prompt: gtk::Box,
+    discover_chips: gtk::Box,
+    discover_seerr_parts: Vec<gtk::Box>,
+    discover_mode: String,
+    discover_genre: Option<(u64, String)>,
+    discover_seerr: Option<crate::seerr::DiscoverFeeds>,
+    discover_seerr_key: String,
     discover_parts: Vec<gtk::Box>,
     discover_data: crate::catalog::Home,
+    seerr_search: Option<(String, nyx_seerr::SeerrSearchResults)>,
+    seerr_search_timer: Option<glib::SourceId>,
+    seerr_search_gen: u64,
     /// Progress waiting to go to the catalog worker with the next request.
     watch: Vec<(nyx_media_model::ItemId, nyx_media_model::WatchState)>,
 }
@@ -41,6 +85,65 @@ thread_local! {
     static CURRENT: RefCell<Option<MediaItem>> = const { RefCell::new(None) };
     static HISTORY: RefCell<Vec<MediaItem>> = const { RefCell::new(Vec::new()) };
     static TOOLBAR_REFRESH: RefCell<Vec<gtk::Widget>> = const { RefCell::new(Vec::new()) };
+    static BULK_MODE: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    static BULK_SELECTED: RefCell<HashMap<String, std::collections::HashSet<nyx_media_model::ItemId>>> = RefCell::new(HashMap::new());
+    static BULK_UI: RefCell<HashMap<String, (gtk::Box, gtk::Label, gtk::ToggleButton)>> = RefCell::new(HashMap::new());
+}
+fn bulk_active_for(page: &str) -> bool {
+    matches!(page, "movies" | "tv") && BULK_MODE.with(|m| m.borrow().get(page).copied().unwrap_or(false))
+}
+fn refresh_bulk_ui(page: &str) {
+    let count = BULK_SELECTED.with(|s| s.borrow().get(page).map_or(0, std::collections::HashSet::len));
+    let active = bulk_active_for(page);
+    BULK_UI.with(|u| {
+        if let Some((bar, label, _)) = u.borrow().get(page) {
+            bar.set_visible(active);
+            label.set_text(&format!("{count} selected"));
+        }
+    });
+}
+fn exit_bulk_mode(page: &str) {
+    BULK_MODE.with(|m| m.borrow_mut().insert(page.to_owned(), false));
+    BULK_SELECTED.with(|s| s.borrow_mut().remove(page));
+    BULK_UI.with(|u| {
+        if let Some((bar, label, toggle)) = u.borrow().get(page) {
+            bar.set_visible(false);
+            label.set_text("0 selected");
+            toggle.set_active(false);
+        }
+    });
+    UI.with(|u| {
+        if let Some(u) = u.borrow().as_ref()
+            && let Some(gp) = u.grids.get(page)
+        {
+            let n = gp.store.n_items();
+            gp.store.items_changed(0, n, n);
+        }
+    });
+}
+fn bulk_toggle_or_open(item: MediaItem, widget: &gtk::Widget) {
+    let page = window::page();
+    if bulk_active_for(&page) {
+        let selected_now = BULK_SELECTED.with(|s| {
+            let mut map = s.borrow_mut();
+            let set = map.entry(page.clone()).or_default();
+            if set.contains(&item.id) {
+                set.remove(&item.id);
+                false
+            } else {
+                set.insert(item.id.clone());
+                true
+            }
+        });
+        if selected_now {
+            widget.add_css_class("selected");
+        } else {
+            widget.remove_css_class("selected");
+        }
+        refresh_bulk_ui(&page);
+    } else {
+        show_detail(item);
+    }
 }
 thread_local! {
     static NARROW: Cell<bool> = const { Cell::new(false) };
@@ -89,11 +192,32 @@ fn card(item: &MediaItem, parent_count: bool, width: i32) -> (Artwork, PosterCar
     play.set_valign(gtk::Align::Center);
     let selected = item.clone();
     play.connect_clicked(move |_| {
+        if selected.id.server.provider == ProviderKind::Seerr {
+            if let Some(lib_item) = crate::availability::find_in_library(&selected).into_iter().next() {
+                if !play_item(&lib_item, false) {
+                    window::status("No playable video is available.");
+                }
+            } else {
+                show_detail(selected.clone());
+            }
+            return;
+        }
         if !play_item(&selected, false) {
             window::status("No playable video is available.");
         }
     });
     art.root.add_overlay(&play);
+    if let Some(badge) = crate::availability::badge_for(item) {
+        let lbl = gtk::Label::new(Some(badge.label));
+        lbl.add_css_class("seerr-badge");
+        lbl.add_css_class(badge.css_class);
+        lbl.set_halign(gtk::Align::End);
+        lbl.set_valign(gtk::Align::Start);
+        lbl.set_margin_top(6);
+        lbl.set_margin_end(6);
+        lbl.set_can_target(false);
+        art.root.add_overlay(&lbl);
+    }
     let selected = item.clone();
     let root = card.root.downgrade();
     let click = gtk::GestureClick::new();
@@ -104,7 +228,7 @@ fn card(item: &MediaItem, parent_count: bool, width: i32) -> (Artwork, PosterCar
             .pick(x, y, gtk::PickFlags::DEFAULT)
             .is_some_and(|w| w.is::<gtk::Button>() || w.ancestor(gtk::Button::static_type()).is_some());
         if !button {
-            show_detail(selected.clone());
+            bulk_toggle_or_open(selected.clone(), root.upcast_ref());
         }
     });
     card.root.add_controller(click);
@@ -134,7 +258,7 @@ fn card(item: &MediaItem, parent_count: bool, width: i32) -> (Artwork, PosterCar
     }
     (art, card)
 }
-fn grid(key: &str) -> (gtk::Box, gio::ListStore) {
+fn grid(key: &str) -> GridPage {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_bind(|_, obj| {
@@ -163,6 +287,7 @@ fn grid(key: &str) -> (gtk::Box, gio::ListStore) {
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::External)
         .vexpand(true)
+        .hexpand(true)
         .child(&view)
         .build();
     let list_factory = gtk::SignalListItemFactory::new();
@@ -182,44 +307,164 @@ fn grid(key: &str) -> (gtk::Box, gio::ListStore) {
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::External)
         .vexpand(true)
+        .hexpand(true)
         .min_content_height(400)
         .child(&list)
         .build();
+
+    let empty_box = widgets::vbox(12);
+    empty_box.set_valign(gtk::Align::Center);
+    empty_box.set_halign(gtk::Align::Center);
+    empty_box.set_vexpand(true);
+    let empty_icon = gtk::Image::from_icon_name("edit-find-symbolic");
+    empty_icon.set_pixel_size(40);
+    empty_icon.add_css_class("dim");
+    empty_box.append(&empty_icon);
+    let empty_label = widgets::label("No matching titles", "dim");
+    empty_box.append(&empty_label);
+    let empty_clear = gtk::Button::with_label("Clear filters");
+    empty_clear.set_halign(gtk::Align::Center);
+    let page_clear = key.to_owned();
+    empty_clear.connect_clicked(move |_| {
+        let mut s = prefs::browse_state(&page_clear);
+        s.filter = crate::browse::Filter::default();
+        s.source.clear();
+        set_browse(&page_clear, s);
+        crate::browse_ui::sync(&page_clear);
+        update_filters();
+    });
+    empty_box.append(&empty_clear);
+
     let stack = gtk::Stack::new();
     stack.set_vexpand(true);
+    stack.set_hexpand(true);
     stack.add_named(&scroll, Some("posters"));
     stack.add_named(&list_scroll, Some("list"));
+    stack.add_named(&empty_box, Some("empty"));
     let list_key = key.to_owned();
-    stack.set_visible_child_name(if prefs::get().list_views.get(&list_key).copied().unwrap_or(false) {
-        "list"
-    } else {
-        "posters"
-    });
-    let bar = widgets::hbox(8);
-    bar.set_halign(gtk::Align::End);
-    let toggle = nyx_ui::widgets::icon_button("view-list-symbolic", "Switch poster/list view");
+    let initial_list = prefs::get().list_views.get(&list_key).copied().unwrap_or(false);
+    stack.set_visible_child_name(if initial_list { "list" } else { "posters" });
+
+    let view_toggle = nyx_ui::widgets::icon_button(
+        if initial_list { "view-grid-symbolic" } else { "view-list-symbolic" },
+        if initial_list { "Switch to poster grid" } else { "Switch to list view" },
+    );
     let switch_stack = stack.downgrade();
-    toggle.connect_clicked(move |_| {
+    let list_key_btn = list_key.clone();
+    view_toggle.connect_clicked(move |btn| {
         let Some(switch_stack) = switch_stack.upgrade() else { return };
+        if switch_stack.visible_child_name().as_deref() == Some("empty") {
+            return;
+        }
         let show_list = switch_stack.visible_child_name().as_deref() != Some("list");
         switch_stack.set_visible_child_name(if show_list { "list" } else { "posters" });
+        btn.set_icon_name(if show_list { "view-grid-symbolic" } else { "view-list-symbolic" });
+        btn.set_tooltip_text(Some(if show_list { "Switch to poster grid" } else { "Switch to list view" }));
         prefs::update(|p| {
-            p.list_views.insert(list_key.clone(), show_list);
+            p.list_views.insert(list_key_btn.clone(), show_list);
         });
     });
-    bar.append(&toggle);
-    let container = widgets::vbox(4);
-    container.set_vexpand(true);
-    container.append(&bar);
-    container.append(&stack);
-    (container, store)
+
+    let alpha = {
+        let view_w = view.downgrade();
+        let list_w = list.downgrade();
+        let stack_w = stack.downgrade();
+        crate::alpha_rail::AlphaRail::new(move |idx| {
+            let Some(stack) = stack_w.upgrade() else { return };
+            if stack.visible_child_name().as_deref() == Some("list") {
+                if let Some(list) = list_w.upgrade() {
+                    list.scroll_to(idx, gtk::ListScrollFlags::NONE, None);
+                }
+            } else if let Some(view) = view_w.upgrade() {
+                view.scroll_to(idx, gtk::ListScrollFlags::NONE, None);
+            }
+        })
+    };
+
+    let content = widgets::hbox(4);
+    content.set_vexpand(true);
+    content.set_hexpand(true);
+    content.append(&stack);
+    content.append(&alpha.root);
+
+    let root = gtk::Overlay::new();
+    root.set_vexpand(true);
+    root.set_hexpand(true);
+    root.set_child(Some(&content));
+    let jump_top = crate::alpha_rail::attach_jump_top(&root, &scroll);
+
+    for scroller in [&scroll, &list_scroll] {
+        let vadj = scroller.vadjustment();
+        let jump_w = jump_top.downgrade();
+        let alpha_c = alpha.clone();
+        let store_w = store.downgrade();
+        let stack_w = stack.downgrade();
+        let this_scroll = scroller.downgrade();
+        vadj.connect_value_changed(move |adj| {
+            let Some(stack) = stack_w.upgrade() else { return };
+            let is_list = stack.visible_child_name().as_deref() == Some("list");
+            let active_is_list = this_scroll.upgrade().is_some_and(|s| s == *stack.child_by_name("list").unwrap().downcast_ref::<gtk::ScrolledWindow>().unwrap());
+            if is_list != active_is_list {
+                return;
+            }
+            if let Some(btn) = jump_w.upgrade() {
+                btn.set_visible(adj.value() > 400.0);
+            }
+            if alpha_c.root.is_visible()
+                && let Some(store) = store_w.upgrade()
+            {
+                let n = store.n_items() as usize;
+                if n > 0 {
+                    let max = (adj.upper() - adj.page_size()).max(1.0);
+                    let frac = (adj.value() / max).clamp(0.0, 1.0);
+                    let idx = ((frac * (n - 1) as f64).round() as u32).min((n - 1) as u32);
+                    if let Some(obj) = store.item(idx).and_downcast::<glib::BoxedAnyObject>() {
+                        let letter = crate::browse::alpha_bucket(&obj.borrow::<MediaItem>().title);
+                        alpha_c.set_active(Some(letter));
+                    }
+                }
+            }
+        });
+    }
+    let jump_w = jump_top.downgrade();
+    let scroll_w = scroll.downgrade();
+    let list_scroll_w = list_scroll.downgrade();
+    let stack_w = stack.downgrade();
+    jump_top.connect_clicked(move |_| {
+        let Some(stack) = stack_w.upgrade() else { return };
+        if stack.visible_child_name().as_deref() == Some("list") {
+            if let Some(s) = list_scroll_w.upgrade() {
+                crate::alpha_rail::scroll_to(&s, 0.0);
+            }
+        } else if let Some(s) = scroll_w.upgrade() {
+            crate::alpha_rail::scroll_to(&s, 0.0);
+        }
+        let _ = &jump_w;
+    });
+
+    GridPage {
+        root,
+        store,
+        view,
+        list,
+        scroll,
+        list_scroll,
+        stack,
+        view_toggle,
+        alpha,
+        jump_top,
+        empty_label,
+        empty_clear,
+        list_key,
+        scroll_top_pending: Rc::new(Cell::new(false)),
+    }
 }
 pub fn list_card(item: &MediaItem) -> gtk::Box {
-    let row = widgets::hbox(12);
+    let row = widgets::hbox(14);
     row.add_css_class("theater-list-card");
     row.add_css_class("poster-card");
-    let art = Artwork::new(72, 108, "video-x-generic-symbolic");
-    artwork::load_poster(&art, item, 144, 216);
+    let art = Artwork::new(64, 96, "video-x-generic-symbolic");
+    artwork::load_poster(&art, item, 128, 192);
     art.root.add_overlay(&media::hover_play());
     let play = gtk::Button::new();
     play.add_css_class("theater-poster-play");
@@ -229,62 +474,116 @@ pub fn list_card(item: &MediaItem) -> gtk::Box {
     play.set_valign(gtk::Align::Center);
     let selected = item.clone();
     play.connect_clicked(move |_| {
+        if selected.id.server.provider == ProviderKind::Seerr {
+            if let Some(lib_item) = crate::availability::find_in_library(&selected).into_iter().next() {
+                if !play_item(&lib_item, false) {
+                    window::status("No playable video is available.");
+                }
+            } else {
+                show_detail(selected.clone());
+            }
+            return;
+        }
         if !play_item(&selected, false) {
             window::status("No playable video is available.");
         }
     });
     art.root.add_overlay(&play);
-    let selected = item.clone();
-    let artwork_root = art.root.downgrade();
-    let click = gtk::GestureClick::new();
-    click.set_button(gtk::gdk::BUTTON_PRIMARY);
-    click.connect_released(move |_, _, x, y| {
-        let Some(root) = artwork_root.upgrade() else { return };
-        let button = root
-            .pick(x, y, gtk::PickFlags::DEFAULT)
-            .is_some_and(|w| w.is::<gtk::Button>() || w.ancestor(gtk::Button::static_type()).is_some());
-        if !button {
-            show_detail(selected.clone());
-        }
-    });
-    art.root.add_controller(click);
+    if let Some(badge) = crate::availability::badge_for(item) {
+        let lbl = gtk::Label::new(Some(badge.label));
+        lbl.add_css_class("seerr-badge");
+        lbl.add_css_class(badge.css_class);
+        lbl.set_halign(gtk::Align::End);
+        lbl.set_valign(gtk::Align::Start);
+        lbl.set_margin_top(4);
+        lbl.set_margin_end(4);
+        lbl.set_can_target(false);
+        art.root.add_overlay(&lbl);
+    }
     row.append(&art.root);
-    let details = gtk::Button::new();
-    details.add_css_class("theater-list-details");
-    details.set_hexpand(true);
-    let content = widgets::hbox(12);
-    let text = widgets::vbox(5);
+
+    let text = widgets::vbox(4);
+    text.add_css_class("theater-list-details");
     text.set_hexpand(true);
+    text.set_valign(gtk::Align::Center);
     let (title, subtitle, episode) = nyx_media_model::tv::labels(item);
-    let title_label = widgets::label(&title, "card-title");
+    let title_label = widgets::label(&title, "theater-list-title");
     title_label.set_max_width_chars(1);
     title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     text.append(&title_label);
-    let facts = [
-        subtitle,
-        episode,
-        item.year.map(|y| y.to_string()).unwrap_or_default(),
-        item.duration_ms.map(|d| format!("{} min", d / 60000)).unwrap_or_default(),
-    ]
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join(" · ");
-    let facts_label = widgets::label(&facts, "card-meta");
-    facts_label.set_max_width_chars(1);
-    facts_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    text.append(&facts_label);
-    let summary = widgets::label(&item.summary, "dim");
-    summary.set_wrap(true);
-    summary.set_max_width_chars(1);
-    summary.set_lines(3);
-    summary.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    text.append(&summary);
-    content.append(&text);
-    details.set_child(Some(&content));
+
+    let year_str = item.year.map(|y| y.to_string()).unwrap_or_default();
+    let show_year = !year_str.is_empty() && !subtitle.contains(&year_str);
+    let runtime_str = item.duration_ms.filter(|d| *d >= 60_000).map(|d| format!("{} min", d / 60_000)).unwrap_or_default();
+    let rating_str = crate::browse::rating(item, "imdb")
+        .or_else(|| item.metadata.ratings.first())
+        .map(|r| format!("★ {:.1}", r.normalized() as f64 / 10.0))
+        .unwrap_or_default();
+    let res_str = item
+        .versions
+        .iter()
+        .find_map(|v| {
+            let q = match (v.width, v.height) {
+                (Some(w), _) if w >= 3800 => Some("4K"),
+                (_, Some(h)) if h >= 2000 => Some("4K"),
+                (Some(w), _) if w >= 1900 => Some("1080p"),
+                (_, Some(h)) if h >= 1000 => Some("1080p"),
+                _ => None,
+            };
+            q.map(str::to_string)
+        })
+        .unwrap_or_default();
+    let facts = [subtitle, episode, if show_year { year_str } else { String::new() }, runtime_str, rating_str, res_str]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !facts.is_empty() {
+        let facts_label = widgets::label(&facts, "theater-list-meta");
+        facts_label.set_max_width_chars(1);
+        facts_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.append(&facts_label);
+    }
+    let trimmed_summary = item.summary.trim();
+    if !trimmed_summary.is_empty() {
+        let summary = widgets::label(trimmed_summary, "theater-list-summary");
+        summary.set_wrap(true);
+        summary.set_max_width_chars(1);
+        summary.set_lines(2);
+        summary.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.append(&summary);
+    }
+    row.append(&text);
+
+    if item.watch.watched {
+        let done = gtk::Image::from_icon_name("object-select-symbolic");
+        done.add_css_class("dim");
+        done.set_valign(gtk::Align::Center);
+        done.set_margin_end(6);
+        done.set_tooltip_text(Some("Watched"));
+        row.append(&done);
+    } else if let Some(unwatched) = item.metadata.unwatched_episodes.filter(|n| *n > 0) {
+        let badge = widgets::label(&format!("{unwatched}"), "badge");
+        badge.set_valign(gtk::Align::Center);
+        badge.set_margin_end(6);
+        badge.set_tooltip_text(Some(&format!("{unwatched} unwatched")));
+        row.append(&badge);
+    }
+
     let selected = item.clone();
-    details.connect_clicked(move |_| show_detail(selected.clone()));
-    row.append(&details);
+    let row_weak = row.downgrade();
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_PRIMARY);
+    click.connect_released(move |_, _, x, y| {
+        let Some(row) = row_weak.upgrade() else { return };
+        let on_btn = row
+            .pick(x, y, gtk::PickFlags::DEFAULT)
+            .is_some_and(|w| w.is::<gtk::Button>() || w.ancestor(gtk::Button::static_type()).is_some());
+        if !on_btn {
+            bulk_toggle_or_open(selected.clone(), row.upcast_ref());
+        }
+    });
+    row.add_controller(click);
     attach_item_menu(&row, item, true);
     row
 }
@@ -312,85 +611,201 @@ fn set(store: &gio::ListStore, items: Vec<MediaItem>) {
 pub fn build(stack: &gtk::Stack) {
     crate::rating_icons::install();
     let home = widgets::page("home");
-    stack.add_named(&home.root, Some("home"));
+    let home_overlay = gtk::Overlay::new();
+    home_overlay.set_vexpand(true);
+    home_overlay.set_hexpand(true);
+    home_overlay.set_child(Some(&home.root));
+    crate::alpha_rail::attach_jump_top(&home_overlay, &home.root);
+    stack.add_named(&home_overlay, Some("home"));
+
     let discover = widgets::page("discover");
-    stack.add_named(&discover.root, Some("discover"));
-    let discover_filter = widgets::dropdown(&servers::filters(), &prefs::get().library_filter);
-    discover_filter.set_tooltip_text(Some("Filter discovery by provider or library"));
-    discover_filter.set_halign(gtk::Align::Start);
-    discover_filter.connect_selected_notify(|dd| {
-        if FILTERS_UPDATING.with(|u| u.get()) {
-            return;
-        }
-        let key = servers::filters().get(dd.selected() as usize).map(|(key, _)| key.clone()).unwrap_or_default();
-        UI.with(|u| {
-            if let Some(u) = u.borrow_mut().as_mut() {
-                prefs::update(|p| p.library_filter = key.clone());
-                u.filter = key;
-            }
-        });
-        refresh_grids();
-    });
-    discover.body.append(&discover_filter);
+    let discover_overlay = gtk::Overlay::new();
+    discover_overlay.set_vexpand(true);
+    discover_overlay.set_hexpand(true);
+    discover_overlay.set_child(Some(&discover.root));
+    crate::alpha_rail::attach_jump_top(&discover_overlay, &discover.root);
+    stack.add_named(&discover_overlay, Some("discover"));
+
+    let discover_prompt = widgets::vbox(0);
+    discover.body.append(&discover_prompt);
+    let discover_chips = widgets::hbox(8);
+    discover_chips.add_css_class("discover-chips");
+    let discover_bar = widgets::hbox(8);
+    discover_bar.set_hexpand(true);
+    discover_bar.append(&discover_chips);
+    let d_spacer = widgets::hbox(0);
+    d_spacer.set_hexpand(true);
+    discover_bar.append(&d_spacer);
+    let pick_btn = widgets::labeled_button("media-playlist-shuffle-symbolic", "Pick for me");
+    pick_btn.add_css_class("flat");
+    pick_btn.connect_clicked(|_| crate::smart::open_pick_for_me_dialog());
+    discover_bar.append(&pick_btn);
+    discover.body.append(&discover_bar);
+    let discover_seerr_parts: Vec<_> = (0..6).map(|_| widgets::vbox(12)).collect();
+    for part in &discover_seerr_parts {
+        discover.body.append(part);
+    }
     let discover_parts: Vec<_> = (0..3 + crate::catalog::DISCOVERY_CATEGORIES.len()).map(|_| widgets::vbox(12)).collect();
     for part in &discover_parts {
         discover.body.append(part);
     }
     crate::playlists::build(stack);
+    prefs::update(|p| {
+        p.library_filter.clear();
+        for key in ["movies", "tv", "search"] {
+            if let Some(st) = p.browse.get_mut(key) {
+                st.source.clear();
+            }
+        }
+    });
     let mut grids = HashMap::new();
-    let mut filters = vec![discover_filter];
+    let mut filters = HashMap::new();
     for id in ["movies", "tv", "collections", "search"] {
         let page = widgets::vbox(0);
         let toolbar = widgets::hbox(8);
         toolbar.add_css_class("toolbar");
-        let options = servers::filters();
-        let filter = widgets::dropdown(&options, &prefs::get().library_filter);
-        filter.set_tooltip_text(Some("Filter by library"));
-        let labels = gtk::SignalListItemFactory::new();
-        labels.connect_setup(|_, row| {
-            let row = row.downcast_ref::<gtk::ListItem>().expect("dropdown item");
-            let label = gtk::Label::new(None);
-            label.set_max_width_chars(12);
-            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            row.set_child(Some(&label));
-        });
-        labels.connect_bind(|_, row| {
-            let row = row.downcast_ref::<gtk::ListItem>().expect("dropdown item");
-            if let (Some(value), Some(label)) =
-                (row.item().and_downcast::<gtk::StringObject>(), row.child().and_downcast::<gtk::Label>())
-            {
-                label.set_text(&value.string());
-            }
-        });
-        filter.set_factory(Some(&labels));
-        filter.connect_selected_notify(move |dd| {
-            if FILTERS_UPDATING.with(|u| u.get()) {
-                return;
-            }
-            let key = servers::filters().get(dd.selected() as usize).map(|(key, _)| key.clone()).unwrap_or_default();
-            let mut state = prefs::browse_state(id);
-            state.source = key;
-            set_browse(id, state);
-        });
-        toolbar.append(&filter);
-        filters.push(filter.clone());
+        if id == "collections" {
+            let options = servers::filters_for(id);
+            let filter = widgets::dropdown(&options, &prefs::browse_state(id).source);
+            filter.set_tooltip_text(Some("Filter by collection category"));
+            fit_dropdown(&filter);
+            filter.connect_selected_notify(move |dd| {
+                if FILTERS_UPDATING.with(|u| u.get()) {
+                    return;
+                }
+                let key = servers::filters_for(id).get(dd.selected() as usize).map(|(key, _)| key.clone()).unwrap_or_default();
+                let mut state = prefs::browse_state(id);
+                state.source = key;
+                set_browse(id, state);
+            });
+            toolbar.append(&filter);
+            filters.insert(id, filter.clone());
+        }
         let chips = crate::browse_ui::controls(id, &toolbar);
+        let grid_page = grid(id);
         let spacer = widgets::hbox(0);
         spacer.set_hexpand(true);
         toolbar.append(&spacer);
+        let bulk_bar_opt = if matches!(id, "movies" | "tv") {
+            let select_btn = gtk::ToggleButton::with_label("Select");
+            select_btn.set_tooltip_text(Some("Select multiple items for bulk actions"));
+            select_btn.add_css_class("flat");
+            let p_id = id.to_string();
+            select_btn.connect_toggled(move |btn| {
+                let active = btn.is_active();
+                BULK_MODE.with(|m| m.borrow_mut().insert(p_id.clone(), active));
+                if !active {
+                    BULK_SELECTED.with(|s| s.borrow_mut().remove(&p_id));
+                }
+                refresh_bulk_ui(&p_id);
+            });
+            toolbar.append(&select_btn);
+            let bar = widgets::hbox(8);
+            bar.add_css_class("theater-bulk-bar");
+            bar.set_visible(false);
+            let count_lbl = widgets::label("0 selected", "dim");
+            bar.append(&count_lbl);
+            let spacer_b = widgets::hbox(0);
+            spacer_b.set_hexpand(true);
+            bar.append(&spacer_b);
+            let selected_items = {
+                let p_id = id.to_string();
+                move || -> Vec<MediaItem> {
+                    let ids = BULK_SELECTED.with(|s| s.borrow().get(&p_id).cloned().unwrap_or_default());
+                    UI.with(|u| {
+                        let Some(u) = u.borrow().as_ref().and_then(|u| u.grids.get(p_id.as_str())).cloned() else {
+                            return vec![];
+                        };
+                        (0..u.store.n_items())
+                            .filter_map(|i| u.store.item(i).and_downcast::<glib::BoxedAnyObject>())
+                            .map(|o| o.borrow::<MediaItem>().clone())
+                            .filter(|item| ids.contains(&item.id))
+                            .collect()
+                    })
+                }
+            };
+            let mw = gtk::Button::with_label("Mark watched");
+            let get_mw = selected_items.clone();
+            let p_mw = id.to_string();
+            mw.connect_clicked(move |_| {
+                for item in get_mw() {
+                    set_watched(&item, true);
+                }
+                exit_bulk_mode(&p_mw);
+            });
+            bar.append(&mw);
+            let mu = gtk::Button::with_label("Mark unwatched");
+            let get_mu = selected_items.clone();
+            let p_mu = id.to_string();
+            mu.connect_clicked(move |_| {
+                for item in get_mu() {
+                    set_watched(&item, false);
+                }
+                exit_bulk_mode(&p_mu);
+            });
+            bar.append(&mu);
+            let wl = gtk::Button::with_label("Add to My List");
+            let get_wl = selected_items.clone();
+            let p_wl = id.to_string();
+            wl.connect_clicked(move |_| {
+                let items = get_wl();
+                let n = items.len();
+                crate::smart::add_to_watchlist(&items);
+                window::status(&format!("Added {n} item(s) to My List"));
+                exit_bulk_mode(&p_wl);
+            });
+            bar.append(&wl);
+            let pl = gtk::Button::with_label("Add to playlist…");
+            let get_pl = selected_items;
+            let p_pl = id.to_string();
+            pl.connect_clicked(move |_| {
+                let items = get_pl();
+                if let Some(first) = items.into_iter().next() {
+                    crate::playlists::add_dialog(first);
+                }
+                exit_bulk_mode(&p_pl);
+            });
+            bar.append(&pl);
+            let done = gtk::Button::with_label("Done");
+            done.add_css_class("suggested-action");
+            let p_done = id.to_string();
+            done.connect_clicked(move |_| exit_bulk_mode(&p_done));
+            bar.append(&done);
+            BULK_UI.with(|u| {
+                u.borrow_mut().insert(id.to_string(), (bar.clone(), count_lbl, select_btn));
+            });
+            Some(bar)
+        } else {
+            None
+        };
+        toolbar.append(&grid_page.view_toggle);
         let refresh = nyx_ui::chrome::status_action("view-refresh-symbolic", "Refresh libraries", servers::refresh);
         toolbar.append(&refresh);
         TOOLBAR_REFRESH.with(|r| r.borrow_mut().push(refresh.upcast()));
         page.append(&toolbar);
         page.append(&chips);
-        let (view, store) = grid(id);
-        page.append(&view);
-        grids.insert(id, store);
+        page.append(&grid_page.root);
+        if let Some(bulk_bar) = bulk_bar_opt {
+            page.append(&bulk_bar);
+        }
+        grids.insert(id, grid_page);
         stack.add_named(&page, Some(id));
     }
     let details = widgets::page("details");
-    stack.add_named(&details.root, Some("details"));
-    let home_parts: Vec<_> = (0..5).map(|_| widgets::vbox(12)).collect();
+    let collection_page = widgets::vbox(0);
+    collection_page.set_vexpand(true);
+    collection_page.set_hexpand(true);
+    let details_stack = gtk::Stack::new();
+    details_stack.set_vexpand(true);
+    details_stack.set_hexpand(true);
+    details_stack.add_named(&details.root, Some("standard"));
+    details_stack.add_named(&collection_page, Some("collection"));
+    stack.add_named(&details_stack, Some("details"));
+    let watchlist_page = widgets::page("watchlist");
+    stack.add_named(&watchlist_page.root, Some("watchlist"));
+    let upcoming_page = widgets::page("upcoming");
+    stack.add_named(&upcoming_page.root, Some("upcoming"));
+    let home_parts: Vec<_> = (0..7).map(|_| widgets::vbox(12)).collect();
     for part in &home_parts {
         home.body.append(part);
     }
@@ -399,7 +814,11 @@ pub fn build(stack: &gtk::Stack) {
         *u.borrow_mut() = Some(Ui {
             grids,
             details,
-            filter: prefs::get().library_filter,
+            details_stack,
+            collection_page,
+            watchlist_page,
+            upcoming_page,
+            filter: String::new(),
             sort: prefs::get().library_sort,
             query: String::new(),
             search_scope: "home".into(),
@@ -413,8 +832,20 @@ pub fn build(stack: &gtk::Stack) {
             server_scope: String::new(),
             home_data: Default::default(),
             home_parts,
+            home_scroll: home.root,
+            discover_scroll: discover.root,
+            discover_prompt,
+            discover_chips,
+            discover_seerr_parts,
+            discover_mode: "all".into(),
+            discover_genre: None,
+            discover_seerr: None,
+            discover_seerr_key: String::new(),
             discover_parts,
             discover_data: Default::default(),
+            seerr_search: None,
+            seerr_search_timer: None,
+            seerr_search_gen: 0,
             watch: Vec::new(),
         });
     });
@@ -423,7 +854,7 @@ pub fn build(stack: &gtk::Stack) {
             if crate::window::is_closing() {
                 break;
             }
-            let store = UI.with(|u| {
+            let grid_page = UI.with(|u| {
                 let u = u.borrow();
                 let u = u.as_ref()?;
                 if !view.is_current(u.generation, &u.page) {
@@ -431,26 +862,97 @@ pub fn build(stack: &gtk::Stack) {
                 }
                 Some(u.grids.get(view.page.as_str()).cloned())
             });
-            match store {
-                Some(Some(store)) => {
-                    let selected_sort = prefs::browse_state(&view.page).sort;
+            match grid_page {
+                Some(Some(gp)) => {
+                    let mut items = view.items;
+                    if view.page == "search" {
+                        let seerr_cached = UI.with(|u| {
+                            let u = u.borrow();
+                            let u = u.as_ref()?;
+                            u.seerr_search
+                                .as_ref()
+                                .filter(|(q, _)| q == &u.query)
+                                .map(|(_, r)| (u.filter.clone(), r.clone()))
+                        });
+                        if let Some((filter, seerr_res)) = seerr_cached {
+                            if filter == "provider:seerr" {
+                                items = seerr_res.movies.into_iter().chain(seerr_res.shows).collect();
+                            } else {
+                                let (merged, _) = crate::availability::merge_search_results(items, seerr_res);
+                                items = merged;
+                            }
+                        }
+                    }
+                    let browse_state = prefs::browse_state(&view.page);
+                    let selected_sort = &browse_state.sort;
                     let sourced = matches!(
                         selected_sort.as_str(),
                         "imdb" | "tmdb" | "rt_critic" | "rt_audience" | "metacritic" | "critic" | "audience"
                     );
-                    let rated = view
-                        .items
+                    let rated = items
                         .iter()
                         .filter(|i| {
                             if sourced {
-                                crate::browse::rating(i, &selected_sort).is_some()
+                                crate::browse::rating(i, selected_sort).is_some()
                             } else {
                                 !i.metadata.ratings.is_empty()
                             }
                         })
                         .count();
-                    crate::browse_ui::count(&view.page, view.items.len(), rated);
-                    set(&store, view.items);
+                    crate::browse_ui::count(&view.page, items.len(), rated);
+                    if items.is_empty() {
+                        let has_filters = browse_state.filter != crate::browse::Filter::default() || !browse_state.source.is_empty();
+                        let msg = if view.page == "search" {
+                            let q = UI.with(|u| u.borrow().as_ref().map(|u| u.query.clone()).unwrap_or_default());
+                            if q.is_empty() {
+                                "Type above to search your libraries".to_string()
+                            } else {
+                                format!("No results for “{q}”")
+                            }
+                        } else if has_filters {
+                            format!("No {} match your filters", match view.page.as_str() {
+                                "movies" => "movies",
+                                "tv" => "shows",
+                                "collections" => "collections",
+                                _ => "titles",
+                            })
+                        } else {
+                            format!("No {} in your library yet", match view.page.as_str() {
+                                "movies" => "movies",
+                                "tv" => "shows",
+                                "collections" => "collections",
+                                _ => "titles",
+                            })
+                        };
+                        gp.empty_label.set_text(&msg);
+                        gp.empty_clear.set_visible(has_filters);
+                        gp.stack.set_visible_child_name("empty");
+                        gp.alpha.update(&[], false, false);
+                        gp.jump_top.set_visible(false);
+                        set(&gp.store, items);
+                    } else {
+                        let show_list = prefs::get().list_views.get(&gp.list_key).copied().unwrap_or(false);
+                        gp.stack.set_visible_child_name(if show_list { "list" } else { "posters" });
+                        let show_alpha = matches!(view.page.as_str(), "movies" | "tv" | "collections")
+                            && matches!(selected_sort.as_str(), "" | "title");
+                        let first_letter = items.first().map(|i| crate::browse::alpha_bucket(&i.title));
+                        gp.alpha.update(&items, show_alpha, browse_state.descending);
+                        gp.jump_top.set_margin_end(if gp.alpha.root.is_visible() { 44 } else { 20 });
+                        set(&gp.store, items);
+                        if gp.scroll_top_pending.replace(false) {
+                            let gp_top = gp.clone();
+                            glib::idle_add_local_once(move || {
+                                gp_top.scroll.vadjustment().set_value(0.0);
+                                gp_top.list_scroll.vadjustment().set_value(0.0);
+                                if gp_top.stack.visible_child_name().as_deref() == Some("list") {
+                                    gp_top.list.scroll_to(0, gtk::ListScrollFlags::NONE, None);
+                                } else {
+                                    gp_top.view.scroll_to(0, gtk::ListScrollFlags::NONE, None);
+                                }
+                                gp_top.alpha.set_active(first_letter);
+                            });
+                        }
+                    }
                     crate::rating_index::ensure(&view.page, &prefs::browse_state(&view.page).sort);
                 }
                 Some(None) => {
@@ -481,28 +983,103 @@ pub fn build(stack: &gtk::Stack) {
 }
 /// The sidebar's counts, once per catalog the worker publishes.
 fn count_library() {
-    thread_local! { static COUNTED: RefCell<std::sync::Weak<crate::catalog::Snapshot>> = const { RefCell::new(std::sync::Weak::new()) }; }
+    thread_local! {
+        static COUNTED: RefCell<(std::sync::Weak<crate::catalog::Snapshot>, [bool; 5])> =
+            const { RefCell::new((std::sync::Weak::new(), [false; 5])) };
+    }
     let snapshot = crate::catalog::snapshot();
-    if COUNTED.with(|c| c.borrow().upgrade().is_some_and(|old| std::sync::Arc::ptr_eq(&old, &snapshot))) {
+    let p = prefs::get();
+    let smart_flags = [
+        p.auto_collections_franchises,
+        p.auto_collections_directors,
+        p.auto_collections_quality,
+        p.auto_collections_decades,
+        p.auto_collections_seasonal,
+    ];
+    if COUNTED.with(|c| {
+        let (old, flags) = &*c.borrow();
+        *flags == smart_flags && old.upgrade().is_some_and(|old| std::sync::Arc::ptr_eq(&old, &snapshot))
+    }) {
         return;
     }
-    COUNTED.with(|c| *c.borrow_mut() = std::sync::Arc::downgrade(&snapshot));
+    COUNTED.with(|c| *c.borrow_mut() = (std::sync::Arc::downgrade(&snapshot), smart_flags));
     let mut counts = window::Counts::default();
+    let mut library_items = Vec::new();
+    let mut server_col_keys = Vec::new();
     for group in snapshot.iter() {
         let kind = |k: MediaKind| group.sources.iter().any(|i| i.kind == k);
         counts.movies += kind(MediaKind::Movie) as u64;
         counts.shows += kind(MediaKind::Series) as u64;
-        counts.collections += kind(MediaKind::Collection) as u64;
+        if let Some(col) = group.sources.iter().find(|i| i.kind == MediaKind::Collection) {
+            server_col_keys.push(crate::smart::collection_title_key(&col.title));
+        }
+        if let Some(item) = group.sources.iter().find(|i| !matches!(i.kind, MediaKind::Collection)) {
+            library_items.push(item.clone());
+        }
     }
+    let generated = crate::smart::generate_collections(&library_items, &p);
+    let smart_keys: std::collections::HashSet<String> =
+        generated.iter().map(|(c, _)| crate::smart::collection_title_key(&c.title)).collect();
+    counts.collections =
+        server_col_keys.into_iter().filter(|k| !smart_keys.contains(k)).count() as u64 + generated.len() as u64;
     window::set_counts(counts);
 }
 pub fn search(query: &str, scope: &str) {
-    UI.with(|u| {
-        if let Some(u) = u.borrow_mut().as_mut() {
-            u.query = query.trim().to_lowercase();
-            u.search_scope = scope.into();
+    let trimmed = query.trim().to_lowercase();
+    let trigger_seerr = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        let u = u.as_mut()?;
+        u.query = trimmed.clone();
+        u.search_scope = scope.into();
+        if let Some(timer) = u.seerr_search_timer.take() {
+            timer.remove();
         }
+        u.seerr_search_gen = u.seerr_search_gen.wrapping_add(1);
+        if let Some(gp) = u.grids.get("search") {
+            gp.scroll_top_pending.set(true);
+            gp.active_scroll().vadjustment().set_value(0.0);
+        }
+        if trimmed.is_empty() || !crate::seerr::is_configured() {
+            u.seerr_search = None;
+            return None;
+        }
+        Some((trimmed.clone(), u.seerr_search_gen))
     });
+    if let Some((q, search_gen)) = trigger_seerr {
+        let timer = glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+            UI.with(|u| {
+                if let Some(u) = u.borrow_mut().as_mut() {
+                    u.seerr_search_timer = None;
+                }
+            });
+            let Some(client) = crate::seerr::client() else { return };
+            let q_bg = q.clone();
+            nyx_core::cmd::background(
+                move || crate::seerr::search_sync(&client, &q_bg),
+                move |res| {
+                    if let Ok(results) = res {
+                        let apply = UI.with(|u| {
+                            let mut u = u.borrow_mut();
+                            let Some(u) = u.as_mut() else { return false };
+                            if u.seerr_search_gen != search_gen || u.query != q {
+                                return false;
+                            }
+                            u.seerr_search = Some((q, results));
+                            u.page == "search"
+                        });
+                        if apply {
+                            refresh_grids();
+                        }
+                    }
+                },
+            );
+        });
+        UI.with(|u| {
+            if let Some(u) = u.borrow_mut().as_mut() {
+                u.seerr_search_timer = Some(timer);
+            }
+        });
+    }
     refresh_grids();
 }
 fn refresh_grids() {
@@ -514,14 +1091,109 @@ pub fn show(page: &str) {
             u.page = page.into();
             if matches!(page, "movies" | "tv" | "collections" | "search") {
                 let state = prefs::browse_state(page);
-                u.filter = state.source;
+                u.filter = if page == "collections" { state.source } else { String::new() };
                 u.sort = state.sort;
+            } else {
+                u.filter.clear();
             }
         }
     });
     crate::rating_index::ensure(page, &prefs::browse_state(page).sort);
     crate::browse_ui::sync(page);
+    match page {
+        "watchlist" => render_watchlist(),
+        "upcoming" => render_upcoming(),
+        _ => {}
+    }
     schedule(false);
+}
+fn render_watchlist() {
+    let Some(body) = UI.with(|u| u.borrow().as_ref().map(|u| u.watchlist_page.body.clone())) else {
+        return;
+    };
+    clear(&body);
+    let items = crate::smart::watchlist_items();
+    let header = widgets::hbox(12);
+    let title = widgets::label(&format!("My List · {} title(s)", items.len()), "theater-page-title");
+    title.set_hexpand(true);
+    title.set_xalign(0.0);
+    header.append(&title);
+    let pick = widgets::labeled_button("media-playlist-shuffle-symbolic", "Pick for me");
+    pick.connect_clicked(|_| crate::smart::open_pick_for_me_dialog());
+    header.append(&pick);
+    body.append(&header);
+    if items.is_empty() {
+        body.append(&widgets::empty_state(
+            "theater-bookmark-symbolic",
+            "Nothing saved to My List yet",
+            "Save movies and shows to watch later from their details page or right-click menu.",
+            None,
+        ));
+        return;
+    }
+    let flow = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .homogeneous(false)
+        .row_spacing(18)
+        .column_spacing(18)
+        .build();
+    for item in items {
+        let (art, card) = poster_card(&item, true);
+        crate::artwork::load_poster(&art, &item, 420, 630);
+        flow.insert(&card.root, -1);
+    }
+    body.append(&flow);
+}
+fn render_upcoming() {
+    let Some((body, seerr_feeds)) = UI.with(|u| {
+        u.borrow().as_ref().map(|u| (u.upcoming_page.body.clone(), u.discover_seerr.clone()))
+    }) else {
+        return;
+    };
+    clear(&body);
+    let mut library_items: Vec<MediaItem> = crate::catalog::snapshot()
+        .iter()
+        .filter_map(|g| g.sources.first().cloned())
+        .collect();
+    if let Some(feeds) = seerr_feeds {
+        library_items.extend(feeds.upcoming_movies);
+        library_items.extend(feeds.upcoming_tv);
+    }
+    let entries = crate::smart::upcoming_entries(&library_items);
+    let header = widgets::label("Upcoming Releases", "theater-page-title");
+    header.set_xalign(0.0);
+    body.append(&header);
+    if entries.is_empty() {
+        body.append(&widgets::empty_state(
+            "theater-calendar-symbolic",
+            "No upcoming releases queued",
+            "Connect Seerr or browse upcoming titles in Discover to populate your release calendar.",
+            None,
+        ));
+        return;
+    }
+    let list = widgets::vbox(6);
+    for entry in entries {
+        let row = widgets::hbox(12);
+        row.add_css_class("theater-calendar-row");
+        let date = widgets::label(&entry.date, "dim");
+        date.set_width_chars(12);
+        date.set_xalign(0.0);
+        row.append(&date);
+        let title = widgets::label(&entry.title, "");
+        title.set_hexpand(true);
+        title.set_xalign(0.0);
+        row.append(&title);
+        let sub_lbl = widgets::label(&entry.subtitle, "dim");
+        row.append(&sub_lbl);
+        let btn = gtk::Button::new();
+        btn.add_css_class("flat");
+        btn.set_child(Some(&row));
+        let item = entry.item;
+        btn.connect_clicked(move |_| show_detail(item.clone()));
+        list.append(&btn);
+    }
+    body.append(&list);
 }
 pub fn cancel() {
     RENDERED.with(|r| r.borrow_mut().take());
@@ -683,24 +1355,43 @@ pub fn refresh_watch() {
     }
 }
 pub fn refresh() {
+    UI.with(|u| {
+        if let Some(u) = u.borrow_mut().as_mut() {
+            u.discover_seerr_key.clear();
+            u.discover_seerr = None;
+        }
+    });
+    count_library();
+    update_filters();
     schedule(true);
 }
 fn update_filters() {
-    let state = UI.with(|u| u.borrow().as_ref().map(|u| (u.filters.clone(), u.filter.clone())));
-    let Some((filters, key)) = state else { return };
-    let options = servers::filters();
-    let selected = options.iter().position(|(id, _)| id == &key).unwrap_or(0);
-    if selected == 0 && !key.is_empty() {
-        UI.with(|u| {
-            if let Some(u) = u.borrow_mut().as_mut() {
-                u.filter.clear();
-                prefs::update(|p| p.library_filter.clear());
-            }
-        })
-    }
-    let names: Vec<_> = options.into_iter().map(|(_, label)| label).collect();
+    let filters = UI.with(|u| u.borrow().as_ref().map(|u| u.filters.clone()));
+    let Some(filters) = filters else { return };
     FILTERS_UPDATING.with(|updating| updating.set(true));
-    for filter in filters {
+    for (page, filter) in filters {
+        let key = if page == "discover" { prefs::get().library_filter } else { prefs::browse_state(page).source };
+        let options = servers::filters_for(page);
+        let selected = options.iter().position(|(id, _)| id == &key).unwrap_or(0);
+        if selected == 0 && !key.is_empty() {
+            if page == "discover" {
+                prefs::update(|p| p.library_filter.clear());
+            } else {
+                prefs::update(|p| {
+                    if let Some(s) = p.browse.get_mut(page) {
+                        s.source.clear();
+                    }
+                });
+            }
+            UI.with(|u| {
+                if let Some(u) = u.borrow_mut().as_mut()
+                    && u.page == page
+                {
+                    u.filter.clear();
+                }
+            });
+        }
+        let names: Vec<_> = options.into_iter().map(|(_, label)| label).collect();
         let current: Vec<String> = filter
             .model()
             .map(|m| {
@@ -727,24 +1418,291 @@ fn render_discover(data: crate::catalog::Home) {
         let mut u = u.borrow_mut();
         let u = u.as_mut()?;
         let old = std::mem::replace(&mut u.discover_data, data.clone());
-        Some((u.discover_parts.clone(), old))
+        Some((
+            u.discover_prompt.clone(),
+            u.discover_chips.clone(),
+            u.discover_seerr_parts.clone(),
+            u.discover_mode.clone(),
+            u.discover_genre.clone(),
+            u.discover_seerr.clone(),
+            u.discover_seerr_key.clone(),
+            u.discover_parts.clone(),
+            old,
+        ))
     });
-    if let Some((parts, old)) = state {
-        for (index, title, items, previous) in [
-            (0, "Unwatched movies", &data.continuing, &old.continuing),
-            (1, "Shows to start", &data.movies, &old.movies),
-            (2, "Rediscover older movies", &data.tv, &old.tv),
-        ] {
+    let Some((
+        prompt_box,
+        chips_box,
+        seerr_parts,
+        mode,
+        genre,
+        seerr_feeds,
+        seerr_key,
+        parts,
+        old,
+    )) = state
+    else {
+        return;
+    };
+
+    clear(&prompt_box);
+    if !crate::seerr::is_configured() && !prefs::get().seerr_prompt_dismissed {
+        let banner = widgets::hbox(12);
+        banner.add_css_class("seerr-prompt");
+        let icon = gtk::Image::from_icon_name("network-server-symbolic");
+        banner.append(&icon);
+        let msg = widgets::label("Connect Seerr to discover trending titles and request movies & shows.", "");
+        msg.set_hexpand(true);
+        msg.set_wrap(true);
+        msg.set_xalign(0.0);
+        banner.append(&msg);
+        let connect = gtk::Button::with_label("Connect Seerr");
+        connect.add_css_class("suggested-action");
+        connect.connect_clicked(|_| crate::seerr::connect_dialog());
+        banner.append(&connect);
+        let dismiss = gtk::Button::with_label("Dismiss");
+        dismiss.connect_clicked(|_| {
+            prefs::update(|p| p.seerr_prompt_dismissed = true);
+            let data = UI.with(|u| u.borrow().as_ref().map(|u| u.discover_data.clone()));
+            if let Some(d) = data {
+                render_discover(d);
+            }
+        });
+        banner.append(&dismiss);
+        prompt_box.append(&banner);
+        prompt_box.set_visible(true);
+    } else {
+        prompt_box.set_visible(false);
+    }
+
+    clear(&chips_box);
+    let seerr_on = crate::seerr::is_configured();
+    for (chip_id, label) in [
+        ("all", "All"),
+        ("movies", "Movies"),
+        ("tv", "TV Shows"),
+        ("library", "In Library"),
+    ] {
+        let btn = gtk::Button::with_label(label);
+        if mode == chip_id {
+            btn.add_css_class("active");
+        }
+        let target = chip_id.to_string();
+        btn.connect_clicked(move |_| {
+            let data = UI.with(|u| {
+                let mut u = u.borrow_mut();
+                let u = u.as_mut()?;
+                u.discover_mode = target.clone();
+                Some(u.discover_data.clone())
+            });
+            if let Some(d) = data {
+                render_discover(d);
+            }
+        });
+        chips_box.append(&btn);
+    }
+    if seerr_on {
+        let genre_label = if mode == "genre" {
+            genre.as_ref().map(|(_, n)| format!("Genre: {n} ▾")).unwrap_or_else(|| "Genre ▾".into())
+        } else {
+            "Genre ▾".into()
+        };
+        let genre_btn = gtk::Button::with_label(&genre_label);
+        if mode == "genre" {
+            genre_btn.add_css_class("active");
+        }
+        genre_btn.connect_clicked(|btn| {
+            let Some(client) = crate::seerr::client() else { return };
+            let btn_w = btn.downgrade();
+            nyx_core::cmd::background(
+                move || crate::seerr::all_genres_sync(&client),
+                move |genres| {
+                    let Some(btn) = btn_w.upgrade() else { return };
+                    let entries: Vec<_> = genres
+                        .into_iter()
+                        .take(30)
+                        .map(|g| {
+                            let name = g.name.clone();
+                            let id = g.id;
+                            nyx_ui::menu::item(&g.name, move || {
+                                let data = UI.with(|u| {
+                                    let mut u = u.borrow_mut();
+                                    let u = u.as_mut()?;
+                                    u.discover_mode = "genre".into();
+                                    u.discover_genre = Some((id, name.clone()));
+                                    Some(u.discover_data.clone())
+                                });
+                                if let Some(d) = data {
+                                    render_discover(d);
+                                }
+                            })
+                        })
+                        .collect();
+                    if !entries.is_empty() {
+                        nyx_ui::menu::popup_below(&btn, entries);
+                    }
+                },
+            );
+        });
+        chips_box.append(&genre_btn);
+
+        let req_btn = gtk::Button::with_label("My Requests");
+        if mode == "requests" {
+            req_btn.add_css_class("active");
+        }
+        req_btn.connect_clicked(|_| {
+            let data = UI.with(|u| {
+                let mut u = u.borrow_mut();
+                let u = u.as_mut()?;
+                u.discover_mode = "requests".into();
+                Some(u.discover_data.clone())
+            });
+            if let Some(d) = data {
+                render_discover(d);
+            }
+        });
+        chips_box.append(&req_btn);
+    }
+
+    let wanted_key = if !seerr_on || mode == "library" {
+        String::new()
+    } else if mode == "genre" {
+        format!("genre:{}", genre.as_ref().map(|(id, _)| *id).unwrap_or(0))
+    } else {
+        mode.clone()
+    };
+
+    if !wanted_key.is_empty()
+        && seerr_key != wanted_key
+        && let Some(client) = crate::seerr::client()
+    {
+            let req_key = wanted_key.clone();
+            let req_mode = mode.clone();
+            let req_genre = genre.as_ref().map(|(id, _)| *id).unwrap_or(0);
+            UI.with(|u| {
+                if let Some(u) = u.borrow_mut().as_mut() {
+                    u.discover_seerr_key = req_key.clone();
+                }
+            });
+            nyx_core::cmd::background(
+                move || match req_mode.as_str() {
+                    "movies" => crate::seerr::fetch_discover_movies(&client, false),
+                    "tv" => crate::seerr::fetch_discover_shows(&client, false),
+                    "genre" if req_genre > 0 => crate::seerr::fetch_discover_genre(&client, req_genre, false),
+                    "requests" => crate::seerr::fetch_my_requests(&client, None),
+                    _ => crate::seerr::fetch_discover_all(&client, false),
+                },
+                move |res| {
+                    if let Ok(feeds) = res {
+                        let current = UI.with(|u| {
+                            let mut u = u.borrow_mut();
+                            let u = u.as_mut()?;
+                            if u.discover_seerr_key != req_key {
+                                return None;
+                            }
+                            u.discover_seerr = Some(feeds);
+                            Some(u.discover_data.clone())
+                        });
+                        if let Some(d) = current {
+                            render_discover(d);
+                        }
+                    }
+                },
+            );
+    }
+
+    for part in &seerr_parts {
+        clear(part);
+        part.set_visible(false);
+    }
+    if !wanted_key.is_empty() && seerr_key == wanted_key
+        && let Some(feeds) = seerr_feeds
+    {
+        let mut shelves: Vec<(&str, Vec<MediaItem>)> = Vec::new();
+        if !feeds.trending.is_empty() {
+            shelves.push(("Trending on Seerr", feeds.trending));
+        }
+        if !feeds.popular_movies.is_empty() {
+            shelves.push(("Popular movies", feeds.popular_movies));
+        }
+        if !feeds.popular_tv.is_empty() {
+            shelves.push(("Popular TV shows", feeds.popular_tv));
+        }
+        if !feeds.upcoming_movies.is_empty() {
+            shelves.push(("Upcoming movies", feeds.upcoming_movies));
+        }
+        if !feeds.upcoming_tv.is_empty() {
+            shelves.push(("Upcoming TV", feeds.upcoming_tv));
+        }
+        if !feeds.genre_movies.is_empty() {
+            shelves.push(("Genre movies", feeds.genre_movies));
+        }
+        if !feeds.genre_tv.is_empty() {
+            shelves.push(("Genre TV", feeds.genre_tv));
+        }
+        if !feeds.my_requests.is_empty() {
+            crate::seerr::notify_fulfilled_requests(&feeds.my_requests);
+            if mode == "requests" {
+                let mut pending = 0usize;
+                let mut processing = 0usize;
+                let mut available = 0usize;
+                for r in &feeds.my_requests {
+                    match r.media_status {
+                        nyx_seerr::SeerrMediaStatus::Available => available += 1,
+                        nyx_seerr::SeerrMediaStatus::Processing | nyx_seerr::SeerrMediaStatus::PartiallyAvailable => processing += 1,
+                        _ => pending += 1,
+                    }
+                }
+                let summary = widgets::label(
+                    &format!("Requests: {} total  ·  Pending: {pending}  ·  Processing: {processing}  ·  Available: {available}", feeds.my_requests.len()),
+                    "dim",
+                );
+                summary.set_xalign(0.0);
+                seerr_parts[0].append(&summary);
+                seerr_parts[0].set_visible(true);
+            }
+            let req_items = feeds.my_requests.iter().map(crate::seerr::request_to_media_item).collect();
+            shelves.push(("My requests", req_items));
+        }
+        for (idx, (heading, items)) in shelves.into_iter().take(seerr_parts.len()).enumerate() {
+            ROWS.with(|r| {
+                r.borrow_mut().remove(heading);
+            });
+            row(&seerr_parts[idx], heading, items, Cards::Posters, None);
+        }
+    }
+
+    let show_library = matches!(mode.as_str(), "all" | "movies" | "tv" | "library");
+    for (index, title, items, previous) in [
+        (0, "Unwatched movies", &data.continuing, &old.continuing),
+        (1, "Shows to start", &data.movies, &old.movies),
+        (2, "Rediscover older movies", &data.tv, &old.tv),
+    ] {
+        let visible = show_library
+            && match mode.as_str() {
+                "movies" => index == 0 || index == 2,
+                "tv" => index == 1,
+                _ => true,
+            };
+        if visible {
             if items != previous || parts[index].first_child().is_none() {
                 row(&parts[index], title, items.clone(), Cards::Posters, None);
             }
+            parts[index].set_visible(!items.is_empty());
+        } else {
+            parts[index].set_visible(false);
         }
-        for (index, title) in crate::catalog::DISCOVERY_CATEGORIES.iter().enumerate() {
-            let items = data.discovery.get(index).cloned().unwrap_or_default();
-            let previous = old.discovery.get(index).cloned().unwrap_or_default();
+    }
+    for (index, title) in crate::catalog::DISCOVERY_CATEGORIES.iter().enumerate() {
+        let items = data.discovery.get(index).cloned().unwrap_or_default();
+        let previous = old.discovery.get(index).cloned().unwrap_or_default();
+        if show_library {
             if items != previous || parts[index + 3].first_child().is_none() {
-                row(&parts[index + 3], title, items, Cards::Posters, None);
+                row(&parts[index + 3], title, items.clone(), Cards::Posters, None);
             }
+            parts[index + 3].set_visible(!items.is_empty());
+        } else {
+            parts[index + 3].set_visible(false);
         }
     }
 }
@@ -795,12 +1753,14 @@ fn render_home(data: crate::catalog::Home) {
             retry.connect_clicked(move |_| match provider {
                 ProviderKind::Plex => plex::refresh(),
                 ProviderKind::Jellyfin => crate::jellyfin::refresh(),
+                ProviderKind::Seerr => crate::seerr::refresh(),
             });
             line.append(&retry);
             let login = widgets::labeled_button("network-server-symbolic", "Sign in again");
             login.connect_clicked(move |_| match provider {
                 ProviderKind::Plex => plex::connect_dialog(),
                 ProviderKind::Jellyfin => crate::jellyfin::connect_dialog(),
+                ProviderKind::Seerr => crate::seerr::connect_dialog(),
             });
             line.append(&login);
             parts[0].append(&line);
@@ -831,6 +1791,55 @@ fn render_home(data: crate::catalog::Home) {
                 }
             }
         }
+    }
+    let wl = crate::smart::watchlist_items();
+    clear(&parts[5]);
+    if !wl.is_empty() {
+        if let Some(shelf) = row(&parts[5], "My List", wl, Cards::Posters, None) {
+            shelf.set_more("All saved", || window::navigate("watchlist"));
+        }
+        parts[5].set_visible(true);
+    } else {
+        parts[5].set_visible(false);
+    }
+    clear(&parts[6]);
+    let snap = crate::catalog::snapshot();
+    let anchor = snap
+        .iter()
+        .filter_map(|g| g.sources.first())
+        .filter(|i| i.watch.watched && matches!(i.kind, MediaKind::Movie | MediaKind::Series))
+        .max_by_key(|i| i.watch.updated_at)
+        .cloned();
+    if let Some(anchor) = anchor {
+        let anchor_dirs: Vec<&str> = anchor
+            .metadata
+            .credits
+            .iter()
+            .filter(|c| c.department.eq_ignore_ascii_case("Directing") || c.role.eq_ignore_ascii_case("Director"))
+            .map(|c| c.name.as_str())
+            .collect();
+        let mut recs: Vec<MediaItem> = snap
+            .iter()
+            .filter_map(|g| g.sources.first())
+            .filter(|i| {
+                i.id != anchor.id
+                    && !i.watch.watched
+                    && matches!(i.kind, MediaKind::Movie | MediaKind::Series)
+                    && (i.metadata.genres.iter().any(|g| anchor.metadata.genres.contains(g))
+                        || i.metadata.credits.iter().any(|c| anchor_dirs.contains(&c.name.as_str())))
+            })
+            .take(16)
+            .cloned()
+            .collect();
+        if !recs.is_empty() {
+            recs.truncate(16);
+            row(&parts[6], &format!("Because you watched {}", anchor.title), recs, Cards::Posters, None);
+            parts[6].set_visible(true);
+        } else {
+            parts[6].set_visible(false);
+        }
+    } else {
+        parts[6].set_visible(false);
     }
 }
 fn render_hero(part: &gtk::Box, data: &crate::catalog::Home) {
@@ -970,7 +1979,7 @@ fn hero(item: &MediaItem, count: usize, index: usize) -> gtk::Overlay {
         }
     });
     buttons.append(&play);
-    let details = widgets::labeled_button("dialog-information-symbolic", "Details");
+    let details = widgets::labeled_button("theater-info-symbolic", "Details");
     let current = item.clone();
     details.connect_clicked(move |_| show_detail(current.clone()));
     buttons.append(&details);
@@ -1030,11 +2039,32 @@ fn still_card(item: &MediaItem) -> (gtk::Widget, impl Fn(i32) + 'static) {
     play.update_property(&[gtk::accessible::Property::Label(action)]);
     let selected = item.clone();
     play.connect_clicked(move |_| {
+        if selected.id.server.provider == ProviderKind::Seerr {
+            if let Some(lib_item) = crate::availability::find_in_library(&selected).into_iter().next() {
+                if !play_item(&lib_item, false) {
+                    window::status("No playable video is available.");
+                }
+            } else {
+                show_detail(selected.clone());
+            }
+            return;
+        }
         if !play_item(&selected, false) {
             window::status("No playable video is available.");
         }
     });
     art.root.add_overlay(&play);
+    if let Some(badge) = crate::availability::badge_for(item) {
+        let lbl = gtk::Label::new(Some(badge.label));
+        lbl.add_css_class("seerr-badge");
+        lbl.add_css_class(badge.css_class);
+        lbl.set_halign(gtk::Align::End);
+        lbl.set_valign(gtk::Align::Start);
+        lbl.set_margin_top(6);
+        lbl.set_margin_end(6);
+        lbl.set_can_target(false);
+        art.root.add_overlay(&lbl);
+    }
     let text = widgets::vbox(1);
     text.add_css_class("still-text");
     text.set_valign(gtk::Align::End);
@@ -1078,7 +2108,7 @@ fn still_card(item: &MediaItem) -> (gtk::Widget, impl Fn(i32) + 'static) {
             .pick(x, y, gtk::PickFlags::DEFAULT)
             .is_some_and(|w| w.is::<gtk::Button>() || w.ancestor(gtk::Button::static_type()).is_some());
         if !button {
-            show_detail(selected.clone());
+            bulk_toggle_or_open(selected.clone(), root.upcast_ref());
         }
     });
     art.root.add_controller(click);
@@ -1168,6 +2198,12 @@ fn row(
     })
 }
 pub fn show_detail(item: MediaItem) {
+    if item.id.server.provider == ProviderKind::Seerr
+        && let Some(lib_item) = crate::availability::find_in_library(&item).into_iter().next()
+    {
+        show_detail(lib_item);
+        return;
+    }
     if window::page() != "details" {
         HISTORY.with(|h| h.borrow_mut().clear());
         CURRENT.with(|c| c.borrow_mut().take());
@@ -1187,7 +2223,38 @@ pub fn show_detail(item: MediaItem) {
         next
     });
     window::navigate("details");
+    if crate::smart::is_smart_collection(&item.id)
+        && let Some((col, members)) = crate::smart::smart_collection_members(&item.id)
+    {
+        detail(col, members);
+        window::status("");
+        return;
+    }
     detail(item.clone(), vec![]);
+    if item.id.server.provider == ProviderKind::Seerr {
+        let Some(client) = crate::seerr::client() else {
+            window::status("Seerr is offline.");
+            return;
+        };
+        window::status("Loading Seerr details…");
+        let item_bg = item.clone();
+        nyx_core::cmd::background(
+            move || crate::seerr::details_bundle_sync(&client, &item_bg),
+            move |res| {
+                if DETAIL_GENERATION.with(|g| g.get()) != generation || window::is_closing() {
+                    return;
+                }
+                match res {
+                    Ok(bundle) => {
+                        window::status("");
+                        detail_seerr(bundle);
+                    }
+                    Err(e) => window::status(&e.to_string()),
+                }
+            },
+        );
+        return;
+    }
     window::status("Loading details…");
     let client = servers::client(&item.id.server);
     let online = client.is_some();
@@ -1287,8 +2354,142 @@ fn detail(mut item: MediaItem, children: Vec<MediaItem>) {
     }
     RENDERED.with(|r| *r.borrow_mut() = Some(rendered));
     CURRENT.with(|c| *c.borrow_mut() = Some(item.clone()));
-    let body = UI.with(|u| u.borrow().as_ref().map(|u| u.details.body.clone()));
-    let Some(body) = body else { return };
+    let ui_pages = UI.with(|u| {
+        u.borrow().as_ref().map(|u| (u.details.body.clone(), u.details_stack.clone(), u.collection_page.clone()))
+    });
+    let Some((body, details_stack, collection_page)) = ui_pages else { return };
+    if item.kind == MediaKind::Collection {
+        details_stack.set_visible_child_name("collection");
+        clear(&collection_page);
+        let header_overlay = gtk::Overlay::new();
+        header_overlay.add_css_class("theater-collection-header");
+        let back = nyx_ui::media::Artwork::new(1, 164, "video-display-symbolic");
+        back.root.add_css_class("theater-backdrop");
+        back.root.set_hexpand(true);
+        back.root.set_halign(gtk::Align::Fill);
+        back.picture.set_size_request(-1, -1);
+        back.picture.set_hexpand(true);
+        back.placeholder.set_size_request(-1, 164);
+        if crate::smart::is_smart_collection(&item.id) {
+            if let Some((srv, key)) = crate::smart::smart_collection_backdrop(&item.id) {
+                crate::artwork::load(&back, &srv, Some(&key), 1280, 720);
+            }
+        } else {
+            crate::artwork::load(&back, &item.id.server, item.backdrop.as_deref().or(item.poster.as_deref()), 1280, 720);
+        }
+        header_overlay.set_child(Some(&back.root));
+        let shade = widgets::vbox(0);
+        shade.add_css_class("theater-collection-shade");
+        shade.set_size_request(-1, 164);
+        shade.set_can_target(false);
+        header_overlay.add_overlay(&shade);
+
+        let fg = widgets::hbox(18);
+        fg.set_margin_start(24);
+        fg.set_margin_end(24);
+        fg.set_margin_top(16);
+        fg.set_margin_bottom(16);
+        fg.set_valign(gtk::Align::Center);
+        let poster = nyx_ui::media::Artwork::new(88, 132, "theater-layers-symbolic");
+        poster.root.add_css_class("theater-detail-poster");
+        poster.root.set_valign(gtk::Align::Center);
+        crate::artwork::load_poster(&poster, &item, 420, 630);
+        fg.append(&poster.root);
+
+        let info = widgets::vbox(4);
+        info.set_hexpand(true);
+        info.set_valign(gtk::Align::Center);
+        let title_lbl = widgets::label(&item.title, "theater-collection-title");
+        title_lbl.set_xalign(0.0);
+        title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        info.append(&title_lbl);
+
+        let members_watch: Vec<MediaItem> = children.into_iter().map(servers::latest_watch).collect();
+        let sub_text = if item.summary.is_empty() {
+            format!("{} titles", members_watch.len())
+        } else {
+            format!("{} titles · {}", members_watch.len(), item.summary)
+        };
+        let sub_lbl = widgets::label(&sub_text, "theater-collection-sub");
+        sub_lbl.set_xalign(0.0);
+        sub_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        info.append(&sub_lbl);
+
+        let actions = widgets::hbox(8);
+        actions.set_margin_top(6);
+        let playable: Vec<MediaItem> = members_watch
+            .iter()
+            .filter(|m| matches!(m.kind, MediaKind::Movie | MediaKind::Episode) && !m.versions.is_empty())
+            .cloned()
+            .collect();
+        let play_all = widgets::labeled_button("media-playback-start-symbolic", "Play all");
+        play_all.add_css_class("suggested-action");
+        play_all.set_sensitive(!playable.is_empty());
+        let p_all = playable.clone();
+        play_all.connect_clicked(move |_| crate::playlists::play_items(p_all.clone()));
+        actions.append(&play_all);
+
+        let shuffle = widgets::labeled_button("media-playlist-shuffle-symbolic", "Shuffle");
+        shuffle.set_sensitive(playable.len() > 1);
+        let p_shuf = playable;
+        shuffle.connect_clicked(move |_| {
+            let mut items = p_shuf.clone();
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.subsec_nanos() as u64 | 1);
+            for i in (1..items.len()).rev() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let j = (seed as usize) % (i + 1);
+                items.swap(i, j);
+            }
+            crate::playlists::play_items(items);
+        });
+        actions.append(&shuffle);
+
+        let spacer = widgets::hbox(0);
+        spacer.set_hexpand(true);
+        actions.append(&spacer);
+
+        let gp = grid("collection_contents");
+        gp.root.set_vexpand(true);
+        gp.root.set_hexpand(true);
+        set(&gp.store, members_watch.clone());
+
+        let sort_opts = widgets::opts(&[
+            ("year_asc", "Release year ↑"),
+            ("year_desc", "Release year ↓"),
+            ("title", "Title (A–Z)"),
+            ("rating", "Rating"),
+        ]);
+        let sort_dd = widgets::dropdown(&sort_opts, "year_asc");
+        let store_sort = gp.store.clone();
+        let base_items = Rc::new(members_watch);
+        sort_dd.connect_selected_notify(move |dd| {
+            let mut sorted = (*base_items).clone();
+            match dd.selected() {
+                1 => sorted.sort_by(|a, b| b.year.cmp(&a.year).then_with(|| a.title.cmp(&b.title))),
+                2 => sorted.sort_by_key(|a| a.title.to_lowercase()),
+                3 => sorted.sort_by(|a, b| {
+                    let ra = a.metadata.ratings.first().map_or(0, |r| r.value);
+                    let rb = b.metadata.ratings.first().map_or(0, |r| r.value);
+                    rb.cmp(&ra).then_with(|| a.title.cmp(&b.title))
+                }),
+                _ => sorted.sort_by(|a, b| a.year.cmp(&b.year).then_with(|| a.title.cmp(&b.title))),
+            }
+            set(&store_sort, sorted);
+        });
+        actions.append(&sort_dd);
+        actions.append(&gp.view_toggle);
+
+        info.append(&actions);
+        fg.append(&info);
+        header_overlay.add_overlay(&fg);
+        header_overlay.set_measure_overlay(&fg, true);
+        collection_page.append(&header_overlay);
+        collection_page.append(&gp.root);
+        return;
+    }
+    details_stack.set_visible_child_name("standard");
     while let Some(child) = body.first_child() {
         body.remove(&child);
     }
@@ -1310,9 +2511,10 @@ fn detail(mut item: MediaItem, children: Vec<MediaItem>) {
             MediaKind::Series => "show_contents",
             _ => "season_contents",
         };
-        let (view, store) = grid(view_key);
-        set(&store, children.into_iter().map(servers::latest_watch).collect());
-        section.append(&view);
+        let gp = grid(view_key);
+        gp.scroll.set_min_content_height(460);
+        set(&gp.store, children.into_iter().map(servers::latest_watch).collect());
+        section.append(&gp.root);
         body.append(&section);
     }
     crate::rich_details::people(&body, &item);
@@ -1361,7 +2563,101 @@ fn copy_line(item: &MediaItem, choice: &PlaybackChoice) -> String {
         PlaybackChoice::Automatic(_) => "plays directly",
         PlaybackChoice::Source(..) => "this copy",
     };
-    format!("<b>{}</b> from {} · {how}", escape(&quality), escape(&source_label(&source)))
+    format!("<span weight=\"500\">{}</span> from {} · {how}", escape(&quality), escape(&source_label(&source)))
+}
+fn pick_random_item(items: &[MediaItem]) -> Option<&MediaItem> {
+    if items.is_empty() {
+        return None;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize)
+        .unwrap_or(0);
+    Some(&items[nanos % items.len()])
+}
+fn series_episodes_sync_or_bg(series: MediaItem, queue_unwatched: bool) -> Option<Vec<MediaItem>> {
+    let cached_children = RENDERED.with(|r| {
+        r.borrow()
+            .as_ref()
+            .filter(|(parent, _, _)| parent.id == series.id)
+            .map(|(_, children, _)| children.clone())
+    });
+    if let Some(children) = cached_children
+        && children.iter().any(|c| c.kind == MediaKind::Episode)
+    {
+        let mut eps: Vec<_> = children.into_iter().filter(|c| c.kind == MediaKind::Episode).collect();
+        eps.sort_by_key(|e| (e.season_number, e.episode_number));
+        if queue_unwatched {
+            let unwatched: Vec<_> = eps.into_iter().filter(|e| !e.watch.watched).collect();
+            if unwatched.is_empty() {
+                window::status("All episodes are already watched.");
+            } else {
+                crate::playlists::play_items(unwatched);
+            }
+            return None;
+        }
+        return Some(eps);
+    }
+    let Some(client) = servers::client(&series.id.server) else {
+        window::status("Server is offline.");
+        return None;
+    };
+    window::status(if queue_unwatched { "Loading unwatched episodes…" } else { "Picking an episode…" });
+    let lib_id = series.library_id.clone();
+    nyx_core::cmd::background(
+        move || {
+            let mut eps = Vec::new();
+            let mut next = None;
+            let mut seasons = Vec::new();
+            loop {
+                let page = client.child_page(&series.id, &lib_id, next.as_deref())?;
+                for item in page.items {
+                    if item.kind == MediaKind::Episode {
+                        eps.push(item);
+                    } else if item.kind == MediaKind::Season {
+                        seasons.push(item);
+                    }
+                }
+                next = page.next;
+                if next.is_none() {
+                    break;
+                }
+            }
+            for season in seasons {
+                let mut s_next = None;
+                loop {
+                    let page = client.child_page(&season.id, &lib_id, s_next.as_deref())?;
+                    eps.extend(page.items.into_iter().filter(|i| i.kind == MediaKind::Episode));
+                    s_next = page.next;
+                    if s_next.is_none() {
+                        break;
+                    }
+                }
+            }
+            eps.sort_by_key(|e| (e.season_number, e.episode_number));
+            Ok::<_, ProviderError>(eps)
+        },
+        move |res| match res {
+            Ok(eps) => {
+                if queue_unwatched {
+                    let unwatched: Vec<_> = eps.into_iter().filter(|e| !e.watch.watched).collect();
+                    if unwatched.is_empty() {
+                        window::status("All episodes are already watched.");
+                    } else {
+                        crate::playlists::play_items(unwatched);
+                    }
+                } else if let Some(ep) = pick_random_item(&eps) {
+                    if !play_item(ep, false) {
+                        window::status("No playable episode is available.");
+                    }
+                } else {
+                    window::status("No episodes found.");
+                }
+            }
+            Err(e) => window::status(&e.to_string()),
+        },
+    );
+    None
 }
 /// Play, Trailer, Mark watched, Add to playlist and ⋯, and which copy plays.
 fn detail_actions(top: &crate::rich_details::Top, item: &MediaItem) {
@@ -1377,6 +2673,62 @@ fn detail_actions(top: &crate::rich_details::Top, item: &MediaItem) {
             }
         });
         actions.append(&play);
+        if item.kind == MediaKind::Series && item.id.server.provider != ProviderKind::Seerr {
+            let rand_btn = widgets::labeled_button("media-playlist-shuffle-symbolic", "Random episode");
+            let selected_r = item.clone();
+            rand_btn.connect_clicked(move |_| {
+                let eps = series_episodes_sync_or_bg(selected_r.clone(), false);
+                if let Some(eps) = eps {
+                    if let Some(ep) = pick_random_item(&eps) {
+                        if !play_item(ep, false) {
+                            window::status("No playable episode is available.");
+                        }
+                    } else {
+                        window::status("No playable episode found.");
+                    }
+                }
+            });
+            actions.append(&rand_btn);
+            let queue_btn = widgets::labeled_button("view-list-symbolic", "Queue unwatched");
+            let selected_q = item.clone();
+            queue_btn.connect_clicked(move |_| {
+                let _ = series_episodes_sync_or_bg(selected_q.clone(), true);
+            });
+            actions.append(&queue_btn);
+        }
+        if item.kind == MediaKind::Series
+            && item.id.server.provider != ProviderKind::Seerr
+            && crate::seerr::is_configured()
+            && crate::seerr::is_online()
+            && crate::seerr::tmdb_id_of(item).is_some()
+        {
+            let req_missing = widgets::labeled_button("list-add-symbolic", "Request missing seasons");
+            let selected = item.clone();
+            req_missing.connect_clicked(move |btn| {
+                let Some(client) = crate::seerr::client() else { return };
+                btn.set_sensitive(false);
+                let btn_w = btn.downgrade();
+                let item_bg = selected.clone();
+                let item_ui = selected.clone();
+                nyx_core::cmd::background(
+                    move || crate::seerr::details_bundle_sync(&client, &item_bg),
+                    move |res| {
+                        if let Some(b) = btn_w.upgrade() {
+                            b.set_sensitive(true);
+                        }
+                        match res {
+                            Ok(bundle) => {
+                                crate::seerr::season_picker_dialog(&item_ui, &bundle.seasons, || {
+                                    rerender_current();
+                                });
+                            }
+                            Err(e) => window::status(&e.to_string()),
+                        }
+                    },
+                );
+            });
+            actions.append(&req_missing);
+        }
     }
     let choices = Rc::new(if playable { playback_choices(item) } else { vec![] });
     let version = Rc::new(Cell::new(0usize));
@@ -1456,6 +2808,30 @@ fn detail_actions(top: &crate::rich_details::Top, item: &MediaItem) {
     }
     if matches!(item.kind, MediaKind::Movie | MediaKind::Episode | MediaKind::Season | MediaKind::Series) {
         actions.append(&watched_button(item));
+    }
+    if matches!(item.kind, MediaKind::Movie | MediaKind::Series) {
+        let saved = crate::smart::is_watchlisted(&item.id);
+        let wl_btn = widgets::labeled_button(
+            "theater-bookmark-symbolic",
+            if saved { "In My List" } else { "My List" },
+        );
+        wl_btn.set_tooltip_text(Some(if saved { "Remove from My List" } else { "Save to My List" }));
+        let selected = item.clone();
+        wl_btn.connect_clicked(move |btn| {
+            let now_saved = crate::smart::toggle_watchlist(selected.clone());
+            if let Some(box_w) = btn.child().and_downcast::<gtk::Box>() {
+                if let Some(img) = box_w.first_child().and_downcast::<gtk::Image>() {
+                    img.set_icon_name(Some("theater-bookmark-symbolic"));
+                }
+                if let Some(lbl) = box_w.last_child().and_downcast::<gtk::Label>() {
+                    lbl.set_text(if now_saved { "In My List" } else { "My List" });
+                }
+            }
+            btn.set_tooltip_text(Some(if now_saved { "Remove from My List" } else { "Save to My List" }));
+            window::status(if now_saved { "Added to My List" } else { "Removed from My List" });
+            render_watchlist();
+        });
+        actions.append(&wl_btn);
     }
     if matches!(item.kind, MediaKind::Movie | MediaKind::Episode) {
         let add = widgets::labeled_button("list-add-symbolic", "Add to playlist");
@@ -1574,6 +2950,7 @@ fn source_label(item: &MediaItem) -> String {
     let provider = match item.id.server.provider {
         ProviderKind::Plex => "Plex",
         ProviderKind::Jellyfin => "Jellyfin",
+        ProviderKind::Seerr => return "Seerr".to_string(),
     };
     let library = prefs::get()
         .plex
@@ -1595,7 +2972,7 @@ pub(crate) fn fit_dropdown(dd: &gtk::DropDown) {
     factory.connect_setup(|_, row| {
         let row = row.downcast_ref::<gtk::ListItem>().expect("dropdown item");
         let label = gtk::Label::new(None);
-        label.set_max_width_chars(16);
+        label.set_max_width_chars(22);
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         row.set_child(Some(&label));
     });
@@ -1727,18 +3104,31 @@ fn start_choice(item: &MediaItem, choice: &PlaybackChoice, from_start: bool, mod
 /// The episode after `episode` in its series, on the same server: the next number in
 /// its season, else the first of a later season (specials, season 0, aren't next).
 pub fn next_episode(episode: &MediaItem) -> Option<MediaItem> {
-    if episode.kind != MediaKind::Episode {
+    episode_neighbor(episode, 1)
+}
+
+/// The episode before `episode` in its series, on the same server: the previous number
+/// in its season, else the last of an earlier season (specials, season 0, aren't previous).
+pub fn previous_episode(episode: &MediaItem) -> Option<MediaItem> {
+    episode_neighbor(episode, -1)
+}
+
+fn episode_neighbor(episode: &MediaItem, delta: isize) -> Option<MediaItem> {
+    if episode.kind != MediaKind::Episode || (delta != 1 && delta != -1) {
         return None;
     }
     let series = episode.series.as_ref()?;
     let here = (episode.season_number?, episode.episode_number?);
-    servers::matching(|i| i.kind == MediaKind::Episode && i.series.as_ref() == Some(series) && i.id.server == episode.id.server)
+    let candidates = servers::matching(|i| i.kind == MediaKind::Episode && i.series.as_ref() == Some(series) && i.id.server == episode.id.server)
         .into_iter()
         .filter_map(|i| Some(((i.season_number?, i.episode_number?), i)))
         .filter(|((s, _), _)| *s > 0 || here.0 == 0)
-        .filter(|(at, _)| *at > here)
-        .min_by_key(|(at, _)| *at)
-        .map(|(_, i)| i)
+        .filter(|(at, _)| if delta > 0 { *at > here } else { *at < here });
+    if delta > 0 {
+        candidates.min_by_key(|(at, _)| *at).map(|(_, i)| i)
+    } else {
+        candidates.max_by_key(|(at, _)| *at).map(|(_, i)| i)
+    }
 }
 
 /// After an episode ends: offer the next one, playing it after a countdown.
@@ -1813,7 +3203,33 @@ fn show_item_menu(anchor: &gtk::Widget, x: f64, y: f64, item: MediaItem, show_de
             }
         });
     });
-    if matches!(item.kind, MediaKind::Movie | MediaKind::Episode | MediaKind::Series | MediaKind::Season) {
+    if item.id.server.provider == ProviderKind::Seerr && crate::availability::find_in_library(&item).is_empty() {
+        if item.kind == MediaKind::Movie
+            && let Some(tmdb_id) = crate::seerr::tmdb_id_of(&item)
+        {
+            let title = item.title.clone();
+            let it = item.clone();
+            menu_action(&popover, &menu, "Request movie", move || {
+                let title_req = title.clone();
+                let title_ok = title.clone();
+                let it_cb = it.clone();
+                crate::seerr::request_movie_async(tmdb_id, title_req, move |res| match res {
+                    Ok(_) => {
+                        window::status(&format!("Requested {title_ok}"));
+                        if current().is_some_and(|c| c.id == it_cb.id) {
+                            show_detail(it_cb);
+                        }
+                    }
+                    Err(e) => window::status(&e),
+                });
+            });
+        } else if item.kind == MediaKind::Series {
+            let it = item.clone();
+            menu_action(&popover, &menu, "Request seasons…", move || {
+                show_detail(it.clone());
+            });
+        }
+    } else if matches!(item.kind, MediaKind::Movie | MediaKind::Episode | MediaKind::Series | MediaKind::Season) {
         let label = if item.kind == MediaKind::Series || item.kind == MediaKind::Season {
             "Play next"
         } else if item.resume_ms() > 0 {
@@ -1847,6 +3263,15 @@ fn show_item_menu(anchor: &gtk::Widget, x: f64, y: f64, item: MediaItem, show_de
         menu_action(&popover, &menu, if watched { "Mark unwatched" } else { "Mark watched" }, move || {
             set_watched(&selected, !watched);
         });
+        if matches!(item.kind, MediaKind::Movie | MediaKind::Series) {
+            let saved = crate::smart::is_watchlisted(&item.id);
+            let selected_wl = item.clone();
+            menu_action(&popover, &menu, if saved { "Remove from My List" } else { "Add to My List" }, move || {
+                let now_saved = crate::smart::toggle_watchlist(selected_wl.clone());
+                window::status(if now_saved { "Added to My List" } else { "Removed from My List" });
+                render_watchlist();
+            });
+        }
     }
     if show_details {
         let selected = item.clone();
@@ -1927,12 +3352,15 @@ pub fn play_item(item: &MediaItem, from_start: bool) -> bool {
         return crate::control::next_up(item).is_some_and(|episode| play_item(&episode, from_start));
     }
     if item.kind == MediaKind::Season {
-        return crate::catalog::snapshot()
-            .episodes(&item.id)
-            .into_iter()
-            .filter(|e| !e.watch.watched)
-            .min_by_key(|e| e.episode_number)
-            .is_some_and(|episode| play_item(&episode, from_start));
+        let mut episodes = crate::catalog::snapshot().episodes(&item.id);
+        episodes.sort_by_key(|e| e.episode_number);
+        let next = episodes
+            .iter()
+            .filter(|e| e.resume_ms() > 0)
+            .max_by_key(|e| e.watch.updated_at)
+            .cloned()
+            .or_else(|| episodes.into_iter().find(|e| !e.watch.watched));
+        return next.is_some_and(|episode| play_item(&episode, from_start));
     }
     crate::playlists::clear_queue();
     match playback_choices(item).first() {
@@ -2019,16 +3447,41 @@ fn start_playback(item: MediaItem, version: String, from_start: bool, choice: &s
     );
 }
 
-pub fn set_browse(page: &str, state: crate::browse::State) {
+pub fn scroll_edge(top: bool) {
+    UI.with(|u| {
+        let u = u.borrow();
+        let Some(u) = u.as_ref() else { return };
+        let scroll = match u.page.as_str() {
+            "home" => &u.home_scroll,
+            "discover" => &u.discover_scroll,
+            other => match u.grids.get(other) {
+                Some(gp) => gp.active_scroll(),
+                None => return,
+            },
+        };
+        let adj = scroll.vadjustment();
+        let target = if top { 0.0 } else { (adj.upper() - adj.page_size()).max(0.0) };
+        crate::alpha_rail::scroll_to(scroll, target);
+    });
+}
+
+pub fn set_browse(page: &str, mut state: crate::browse::State) {
+    if page != "collections" {
+        state.source.clear();
+    }
     prefs::update(|p| {
         p.browse.insert(page.into(), state.clone());
     });
     UI.with(|u| {
-        if let Some(u) = u.borrow_mut().as_mut()
-            && u.page == page
-        {
-            u.filter = state.source;
-            u.sort = state.sort;
+        if let Some(u) = u.borrow_mut().as_mut() {
+            if u.page == page {
+                u.filter = if page == "collections" { state.source } else { String::new() };
+                u.sort = state.sort;
+            }
+            if let Some(gp) = u.grids.get(page) {
+                gp.scroll_top_pending.set(true);
+                gp.active_scroll().vadjustment().set_value(0.0);
+            }
         }
     });
     crate::rating_index::ensure(page, &prefs::browse_state(page).sort);
@@ -2038,13 +3491,147 @@ pub fn current() -> Option<MediaItem> {
     CURRENT.with(|c| c.borrow().clone())
 }
 pub fn rerender_current() {
-    let item = current();
-    if let Some(mut item) = item {
-        let previous = item.metadata.clone();
-        crate::metadata::apply(&mut item);
-        if item.metadata != previous && prefs::get().last_section == "details" {
-            show_detail_cached(item);
+    let Some(prev) = current() else { return };
+    if prev.id.server.provider == ProviderKind::Seerr {
+        return;
+    }
+    let mut item = servers::latest_watch(prev.clone());
+    crate::metadata::apply(&mut item);
+    let personal = crate::metadata::personal(&item);
+    let changed = RENDERED.with(|r| {
+        r.borrow()
+            .as_ref()
+            .is_none_or(|(old_item, _, old_personal)| old_item != &item || *old_personal != personal)
+    });
+    if changed && prefs::get().last_section == "details" {
+        RENDERED.with(|r| r.borrow_mut().take());
+        show_detail_cached(item);
+    }
+}
+
+fn detail_seerr(bundle: nyx_seerr::SeerrDetailBundle) {
+    let mut item = bundle.item;
+    crate::metadata::apply(&mut item);
+    RENDERED.with(|r| *r.borrow_mut() = Some((item.clone(), vec![], crate::metadata::personal(&item))));
+    CURRENT.with(|c| *c.borrow_mut() = Some(item.clone()));
+    let ui_pages = UI.with(|u| u.borrow().as_ref().map(|u| (u.details.body.clone(), u.details_stack.clone())));
+    let Some((body, details_stack)) = ui_pages else { return };
+    details_stack.set_visible_child_name("standard");
+    while let Some(child) = body.first_child() {
+        body.remove(&child);
+    }
+    let top = crate::rich_details::top(&item, NARROW.get());
+    attach_item_menu(&top.root, &item, false);
+    body.append(&top.root);
+    let action_state =
+        crate::availability::resolve_action_state(&[], bundle.media_info.as_ref(), &bundle.seasons);
+    let add_cancel = |actions: &gtk::Box, req_id: Option<u64>, it: &MediaItem| {
+        if let Some(req_id) = req_id {
+            let cancel = widgets::labeled_button("edit-delete-symbolic", "Cancel request");
+            let it = it.clone();
+            cancel.connect_clicked(move |b| {
+                b.set_sensitive(false);
+                let bw = b.downgrade();
+                let it = it.clone();
+                crate::seerr::cancel_request_async(req_id, move |res| {
+                    if let Some(b) = bw.upgrade() {
+                        b.set_sensitive(true);
+                    }
+                    match res {
+                        Ok(()) => {
+                            window::status("Request cancelled");
+                            show_detail(it);
+                        }
+                        Err(e) => window::status(&e),
+                    }
+                });
+            });
+            actions.append(&cancel);
         }
+    };
+    match action_state {
+        crate::availability::ActionState::Requestable => {
+            if item.kind == MediaKind::Movie
+                && let Some(tmdb_id) = crate::seerr::tmdb_id_of(&item)
+            {
+                let btn = widgets::labeled_button("list-add-symbolic", "Request");
+                btn.add_css_class("suggested-action");
+                let it = item.clone();
+                btn.connect_clicked(move |b| {
+                    b.set_sensitive(false);
+                    let bw = b.downgrade();
+                    let it = it.clone();
+                    crate::seerr::request_movie_async(tmdb_id, it.title.clone(), move |res| {
+                        if let Some(b) = bw.upgrade() {
+                            b.set_sensitive(true);
+                        }
+                        match res {
+                            Ok(_) => {
+                                window::status(&format!("Requested {}", it.title));
+                                show_detail(it);
+                            }
+                            Err(e) => window::status(&e),
+                        }
+                    });
+                });
+                top.actions.append(&btn);
+            } else if item.kind == MediaKind::Series {
+                let btn = widgets::labeled_button("list-add-symbolic", "Request seasons…");
+                btn.add_css_class("suggested-action");
+                let it = item.clone();
+                let seasons = bundle.seasons.clone();
+                btn.connect_clicked(move |_| {
+                    let it2 = it.clone();
+                    crate::seerr::season_picker_dialog(&it, &seasons, move || {
+                        show_detail(it2.clone());
+                    });
+                });
+                top.actions.append(&btn);
+            }
+        }
+        crate::availability::ActionState::PartiallyAvailable { missing_seasons, pending_request_id } => {
+            let pill = widgets::label("Partially available", "seerr-badge partial");
+            pill.set_valign(gtk::Align::Center);
+            top.actions.append(&pill);
+            if !missing_seasons.is_empty() {
+                let btn = widgets::labeled_button("list-add-symbolic", "Request missing seasons…");
+                btn.add_css_class("suggested-action");
+                let it = item.clone();
+                let seasons = bundle.seasons.clone();
+                btn.connect_clicked(move |_| {
+                    let it2 = it.clone();
+                    crate::seerr::season_picker_dialog(&it, &seasons, move || {
+                        show_detail(it2.clone());
+                    });
+                });
+                top.actions.append(&btn);
+            }
+            add_cancel(&top.actions, pending_request_id, &item);
+        }
+        crate::availability::ActionState::PendingApproval { request_id } => {
+            let pill = widgets::label("Pending approval", "seerr-badge requested");
+            pill.set_valign(gtk::Align::Center);
+            top.actions.append(&pill);
+            add_cancel(&top.actions, request_id, &item);
+        }
+        crate::availability::ActionState::ApprovedProcessing { request_id, label } => {
+            let pill = widgets::label(&label, "seerr-badge processing");
+            pill.set_valign(gtk::Align::Center);
+            top.actions.append(&pill);
+            add_cancel(&top.actions, request_id, &item);
+        }
+        crate::availability::ActionState::RequestProblem { request_id, label } => {
+            let pill = widgets::label(label, "seerr-badge partial");
+            pill.set_valign(gtk::Align::Center);
+            top.actions.append(&pill);
+            add_cancel(&top.actions, request_id, &item);
+        }
+        crate::availability::ActionState::Available => {}
+    }
+    crate::rich_details::about(&body, &item);
+    crate::rich_details::people(&body, &item);
+    if !bundle.recommendations.is_empty() {
+        detail_row(&body, "Recommended", bundle.recommendations);
     }
 }
 fn show_detail_cached(mut item: MediaItem) {

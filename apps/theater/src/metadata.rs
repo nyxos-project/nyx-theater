@@ -135,6 +135,9 @@ pub fn submit(items: &[MediaItem], page: &str) {
         let mut pending = h.pending.lock().unwrap();
         // With no service to ask there's nothing to enrich, so no copy of the library to keep.
         let items = if pending.config.tmdb || pending.config.mdblist {
+            if pending.items.as_ref().is_some_and(|prev| prev.len() == items.len()) {
+                return;
+            }
             let mut items = items.to_vec();
             items.sort_by_key(|i| !(if page == "tv" { i.kind == MediaKind::Series } else { i.kind == MediaKind::Movie }));
             items
@@ -305,6 +308,13 @@ fn run(h: Arc<Hub>) {
         if tmdb.is_none() && mdb.is_none() {
             continue;
         }
+        let series_tmdb: HashMap<ItemId, String> = catalog
+            .iter()
+            .filter(|i| i.kind == MediaKind::Series)
+            .filter_map(|i| {
+                i.external_ids.tmdb.as_deref().filter(|s| digits(s)).map(|t| (i.id.clone(), t.to_string()))
+            })
+            .collect();
         let mut seen = HashSet::new();
         let mut changed = false;
         let mut last_notice = std::time::Instant::now();
@@ -334,8 +344,11 @@ fn run(h: Arc<Hub>) {
                 {
                     continue;
                 }
-                let result =
-                    if name == "tmdb" { fetch_tmdb(&http, item, &catalog, secret, &cfg) } else { fetch_mdb(&http, item, secret) };
+                let result = if name == "tmdb" {
+                    fetch_tmdb(&http, item, &series_tmdb, secret, &cfg)
+                } else {
+                    fetch_mdb(&http, item, secret)
+                };
                 match result {
                     Ok(Some(extra)) => {
                         let previous = std::mem::replace(&mut cached.metadata, extra);
@@ -437,14 +450,13 @@ fn tmdb_json(http: &Client, path: &str, secret: &Secret, cfg: &Config, append: &
 fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
 }
-fn tmdb_route(i: &MediaItem, all: &[MediaItem]) -> Option<String> {
+fn tmdb_route(i: &MediaItem, series_tmdb: &HashMap<ItemId, String>) -> Option<String> {
     let own = i.external_ids.tmdb.as_deref().filter(|s| digits(s));
     match i.kind {
         MediaKind::Movie => Some(format!("movie/{}", own?)),
         MediaKind::Series => Some(format!("tv/{}", own?)),
         MediaKind::Season | MediaKind::Episode => {
-            let parent = all.iter().find(|p| Some(&p.id) == i.series.as_ref())?;
-            let id = parent.external_ids.tmdb.as_deref().filter(|s| digits(s))?;
+            let id = i.series.as_ref().and_then(|sid| series_tmdb.get(sid))?;
             let mut route = format!("tv/{id}/season/{}", i.season_number?);
             if i.kind == MediaKind::Episode {
                 route.push_str(&format!("/episode/{}", i.episode_number?));
@@ -457,11 +469,11 @@ fn tmdb_route(i: &MediaItem, all: &[MediaItem]) -> Option<String> {
 fn fetch_tmdb(
     http: &Client,
     item: &MediaItem,
-    all: &[MediaItem],
+    series_tmdb: &HashMap<ItemId, String>,
     secret: &Secret,
     cfg: &Config,
 ) -> Result<Option<Metadata>, FetchError> {
-    let mut route = tmdb_route(item, all);
+    let mut route = tmdb_route(item, series_tmdb);
     if route.is_none()
         && matches!(item.kind, MediaKind::Movie | MediaKind::Series)
         && let Some(imdb) = item.external_ids.imdb.as_deref().filter(|s| s.starts_with("tt") && s.len() > 2 && digits(&s[2..]))

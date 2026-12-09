@@ -30,6 +30,7 @@ struct State {
     /// The width a card aims for; the cards take what fills the row evenly.
     target: Box<dyn Fn() -> i32>,
     width: Cell<i32>,
+    step_gen: Cell<u64>,
     sizers: RefCell<Vec<(glib::WeakRef<gtk::Widget>, Sizer)>>,
 }
 
@@ -79,6 +80,7 @@ impl Shelf {
             gap,
             target: Box::new(target),
             width: Cell::new(0),
+            step_gen: Cell::new(0),
             sizers: RefCell::new(Vec::new()),
         });
         let adjustment = scroll.hadjustment();
@@ -99,7 +101,7 @@ impl Shelf {
             let s = Rc::downgrade(&state);
             arrow.connect_clicked(move |_| {
                 if let Some(s) = s.upgrade() {
-                    s.step(direction);
+                    s.step(direction, &Rc::downgrade(&s));
                 }
             });
         }
@@ -188,19 +190,26 @@ impl State {
     }
 
     /// A page of whole cards back or on.
-    fn step(&self, direction: f64) {
+    fn step(&self, direction: f64, weak: &Weak<State>) {
         let Some(scroll) = self.scroll.upgrade() else { return };
         let a = scroll.hadjustment();
         let (n, width) = self.columns();
         let page = (n * (width + self.gap)) as f64;
         let end = (a.value() + direction * page).clamp(a.lower(), (a.upper() - a.page_size()).max(a.lower()));
+        let my_gen = self.step_gen.get().wrapping_add(1);
+        self.step_gen.set(my_gen);
         if prefs::get().reduce_motion {
             a.set_value(end);
             return;
         }
         let start = a.value();
         let begun = Cell::new(None::<i64>);
+        let weak = weak.clone();
         scroll.add_tick_callback(move |_, clock| {
+            let Some(state) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if state.step_gen.get() != my_gen {
+                return glib::ControlFlow::Break;
+            }
             let now = clock.frame_time();
             let t0 = begun.get().unwrap_or(now);
             begun.set(Some(t0));

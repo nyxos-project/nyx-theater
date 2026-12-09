@@ -1,8 +1,18 @@
 //! Worker-owned metadata snapshots. Never store tokens or resolved stream URLs.
 use anyhow::{Context, Result, ensure};
-use nyx_media_model::{ItemId, MediaItem, ServerId};
+use nyx_media_model::{ItemId, MediaItem, MediaKind, ServerId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
+
+fn kind_tag(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Movie => "movie",
+        MediaKind::Series => "series",
+        MediaKind::Season => "season",
+        MediaKind::Episode => "episode",
+        MediaKind::Collection => "collection",
+    }
+}
 
 pub struct Cache {
     db: Connection,
@@ -32,44 +42,62 @@ impl Cache {
         Self::from_connection(Connection::open(path)?)
     }
 
-    fn from_connection(db: Connection) -> Result<Self> {
+    fn from_connection(mut db: Connection) -> Result<Self> {
         db.busy_timeout(std::time::Duration::from_secs(3))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version <= 4, "This cache needs a newer version of Theater");
-        // Existing WAL databases need no schema writes on cache readers/artwork workers.
-        if version == 4 {
+        ensure!(version <= 5, "This cache needs a newer version of Theater");
+        let _ = db.pragma_update(None, "synchronous", "NORMAL");
+        if version == 5 {
             return Ok(Self { db });
         }
-        if version == 3 {
-            db.execute_batch(&format!("{LIBRARY_SYNC} PRAGMA user_version=4;"))?;
-            return Ok(Self { db });
+        // WAL must be set outside a transaction; ignore busy if another connection just set it.
+        let _ = db.pragma_update(None, "journal_mode", "WAL");
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version < 4 {
+            tx.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS media (
+                    server TEXT NOT NULL, library TEXT NOT NULL, item TEXT NOT NULL,
+                    metadata TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', PRIMARY KEY(server, library, item));
+                CREATE TABLE IF NOT EXISTS artwork (
+                    server TEXT NOT NULL, artwork_key TEXT NOT NULL, local_path TEXT NOT NULL,
+                    accessed_at INTEGER NOT NULL, bytes INTEGER NOT NULL CHECK(bytes >= 0),
+                    PRIMARY KEY(server, artwork_key));
+                CREATE TABLE IF NOT EXISTS playback_watch (
+                    server TEXT NOT NULL, library TEXT NOT NULL, item TEXT NOT NULL,
+                    metadata TEXT NOT NULL, revision INTEGER NOT NULL,
+                    PRIMARY KEY(server, item));
+                CREATE TABLE IF NOT EXISTS library_snapshots (
+                    server TEXT NOT NULL, library TEXT NOT NULL, revision INTEGER NOT NULL,
+                    PRIMARY KEY(server, library));
+                CREATE TABLE IF NOT EXISTS details (
+                    server TEXT NOT NULL, item TEXT NOT NULL, metadata TEXT NOT NULL,
+                    children TEXT NOT NULL, revision INTEGER NOT NULL,
+                    PRIMARY KEY(server, item));
+                CREATE TABLE IF NOT EXISTS item_snapshots (
+                    server TEXT NOT NULL, item TEXT NOT NULL, revision INTEGER NOT NULL,
+                    PRIMARY KEY(server, item));
+                {LIBRARY_SYNC}"
+            ))?;
         }
-        db.execute_batch(&format!(
-            "PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS media (
-                server TEXT NOT NULL, library TEXT NOT NULL, item TEXT NOT NULL,
-                metadata TEXT NOT NULL, PRIMARY KEY(server, library, item));
-            CREATE TABLE IF NOT EXISTS artwork (
-                server TEXT NOT NULL, artwork_key TEXT NOT NULL, local_path TEXT NOT NULL,
-                accessed_at INTEGER NOT NULL, bytes INTEGER NOT NULL CHECK(bytes >= 0),
-                PRIMARY KEY(server, artwork_key));
-            CREATE TABLE IF NOT EXISTS playback_watch (
-                server TEXT NOT NULL, library TEXT NOT NULL, item TEXT NOT NULL,
-                metadata TEXT NOT NULL, revision INTEGER NOT NULL,
-                PRIMARY KEY(server, item));
-            CREATE TABLE IF NOT EXISTS library_snapshots (
-                server TEXT NOT NULL, library TEXT NOT NULL, revision INTEGER NOT NULL,
-                PRIMARY KEY(server, library));
-            CREATE TABLE IF NOT EXISTS details (
-                server TEXT NOT NULL, item TEXT NOT NULL, metadata TEXT NOT NULL,
-                children TEXT NOT NULL, revision INTEGER NOT NULL,
-                PRIMARY KEY(server, item));
-            CREATE TABLE IF NOT EXISTS item_snapshots (
-                server TEXT NOT NULL, item TEXT NOT NULL, revision INTEGER NOT NULL,
-                PRIMARY KEY(server, item));
-            {LIBRARY_SYNC}
-            PRAGMA user_version=4;"
-        ))?;
+        if version < 5 {
+            // Version 3/4 upgrades might lack the `kind` column or `idx_media_server_item`.
+            let has_kind: bool = tx
+                .prepare("PRAGMA table_info(media)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .any(|c| c.as_deref() == Ok("kind"));
+            if !has_kind {
+                tx.execute_batch(
+                    "ALTER TABLE media ADD COLUMN kind TEXT NOT NULL DEFAULT '';
+                     UPDATE media SET kind = COALESCE(json_extract(metadata, '$.kind'), '');",
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_media_server_item ON media(server, item);
+                 PRAGMA user_version=5;",
+            )?;
+        }
+        tx.commit()?;
         Ok(Self { db })
     }
 
@@ -82,6 +110,17 @@ impl Cache {
 
     /// Retain progress recorded after this network snapshot began.
     pub fn replace_library_since(&mut self, server: &ServerId, library: &str, items: &[MediaItem], started: i64) -> Result<()> {
+        self.replace_library_with_marks(server, library, items, started, None)
+    }
+
+    pub fn replace_library_with_marks(
+        &mut self,
+        server: &ServerId,
+        library: &str,
+        items: &[MediaItem],
+        started: i64,
+        marks: Option<&SyncMarks>,
+    ) -> Result<()> {
         ensure!(
             items.iter().all(|i| &i.id.server == server && i.library_id == library),
             "Snapshot contains another server or library"
@@ -89,11 +128,13 @@ impl Cache {
         let key = serde_json::to_string(server)?;
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM media WHERE server=?1 AND library=?2", params![key, library])?;
-        for item in items {
-            tx.execute(
-                "INSERT INTO media VALUES (?1, ?2, ?3, ?4)",
-                params![key, library, item.id.id, serde_json::to_string(item)?],
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO media (server, library, item, metadata, kind) VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
+            for item in items {
+                insert.execute(params![key, library, item.id.id, serde_json::to_string(item)?, kind_tag(item.kind)])?;
+            }
         }
         tx.execute(
             "DELETE FROM playback_watch WHERE server=?1 AND library=?2 AND revision<=?3
@@ -105,6 +146,13 @@ impl Cache {
             ON CONFLICT(server,library) DO UPDATE SET revision=MAX(revision,excluded.revision)",
             params![key, library, started],
         )?;
+        if let Some(marks) = marks {
+            tx.execute(
+                "INSERT INTO library_sync VALUES (?1,?2,?3,?4,?5) ON CONFLICT(server,library) DO UPDATE
+                SET synced_at=excluded.synced_at, full_at=excluded.full_at, counts=excluded.counts",
+                params![key, library, marks.synced_at, marks.full_at, serde_json::to_string(&marks.counts)?],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -119,6 +167,18 @@ impl Cache {
         collections: Option<&[MediaItem]>,
         started: i64,
     ) -> Result<()> {
+        self.patch_library_with_marks(server, library, changed, collections, started, None)
+    }
+
+    pub fn patch_library_with_marks(
+        &mut self,
+        server: &ServerId,
+        library: &str,
+        changed: &[MediaItem],
+        collections: Option<&[MediaItem]>,
+        started: i64,
+        marks: Option<&SyncMarks>,
+    ) -> Result<()> {
         ensure!(
             changed.iter().chain(collections.into_iter().flatten()).all(|i| &i.id.server == server && i.library_id == library),
             "Snapshot contains another server or library"
@@ -126,35 +186,68 @@ impl Cache {
         let key = serde_json::to_string(server)?;
         let tx = self.db.transaction()?;
         if let Some(collections) = collections {
-            tx.execute(
-                "DELETE FROM media WHERE server=?1 AND library=?2 AND json_extract(metadata, '$.kind')='collection'",
-                params![key, library],
+            tx.execute("DELETE FROM media WHERE server=?1 AND library=?2 AND kind='collection'", params![key, library])?;
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO media (server, library, item, metadata, kind) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(server, library, item) DO UPDATE SET metadata=excluded.metadata, kind=excluded.kind",
             )?;
             for item in collections {
-                tx.execute(
-                    "INSERT INTO media VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(server, library, item) DO UPDATE SET metadata=excluded.metadata",
-                    params![key, library, item.id.id, serde_json::to_string(item)?],
-                )?;
+                upsert.execute(params![key, library, item.id.id, serde_json::to_string(item)?, kind_tag(item.kind)])?;
             }
         }
-        for item in changed {
-            tx.execute(
-                "INSERT INTO media VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(server, library, item) DO UPDATE SET metadata=excluded.metadata",
-                params![key, library, item.id.id, serde_json::to_string(item)?],
+        {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO media (server, library, item, metadata, kind) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(server, library, item) DO UPDATE SET metadata=excluded.metadata, kind=excluded.kind",
             )?;
+            let mut clear_watch =
+                tx.prepare_cached("DELETE FROM playback_watch WHERE server=?1 AND library=?2 AND item=?3 AND revision<=?4")?;
+            for item in changed {
+                upsert.execute(params![key, library, item.id.id, serde_json::to_string(item)?, kind_tag(item.kind)])?;
+                // Only retire local watch overlays for items actually updated in this delta.
+                clear_watch.execute(params![key, library, item.id.id, started])?;
+            }
         }
-        tx.execute(
-            "DELETE FROM playback_watch WHERE server=?1 AND library=?2 AND revision<=?3
-             AND EXISTS(SELECT 1 FROM media m WHERE m.server=playback_watch.server AND m.item=playback_watch.item)",
-            params![key, library, started],
-        )?;
         tx.execute(
             "INSERT INTO library_snapshots VALUES (?1,?2,?3)
              ON CONFLICT(server,library) DO UPDATE SET revision=MAX(revision,excluded.revision)",
             params![key, library, started],
         )?;
+        if let Some(marks) = marks {
+            tx.execute(
+                "INSERT INTO library_sync VALUES (?1,?2,?3,?4,?5) ON CONFLICT(server,library) DO UPDATE
+                SET synced_at=excluded.synced_at, full_at=excluded.full_at, counts=excluded.counts",
+                params![key, library, marks.synced_at, marks.full_at, serde_json::to_string(&marks.counts)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn prune_libraries(&mut self, server: &ServerId, keep: &[&str]) -> Result<()> {
+        let key = serde_json::to_string(server)?;
+        let tx = self.db.transaction()?;
+        let mut stmt = tx.prepare("SELECT DISTINCT library FROM media WHERE server=?1")?;
+        let existing: Vec<String> = stmt.query_map([&key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        for lib in existing {
+            if !keep.contains(&lib.as_str()) {
+                tx.execute("DELETE FROM media WHERE server=?1 AND library=?2", params![key, lib])?;
+                tx.execute("DELETE FROM library_snapshots WHERE server=?1 AND library=?2", params![key, lib])?;
+                tx.execute("DELETE FROM library_sync WHERE server=?1 AND library=?2", params![key, lib])?;
+                tx.execute("DELETE FROM playback_watch WHERE server=?1 AND library=?2", params![key, lib])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_server(&mut self, server: &ServerId) -> Result<()> {
+        let key = serde_json::to_string(server)?;
+        let tx = self.db.transaction()?;
+        for table in ["media", "library_snapshots", "library_sync", "playback_watch", "details", "item_snapshots", "artwork"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE server=?1"), [&key])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -172,7 +265,8 @@ impl Cache {
             "SELECT COALESCE(w.metadata,m.metadata) FROM media m LEFT JOIN playback_watch w
             ON m.server=w.server AND m.item=w.item WHERE m.server=?1 AND m.library=?2
             UNION ALL SELECT w.metadata FROM playback_watch w WHERE w.server=?1 AND w.library=?2
-            AND NOT EXISTS(SELECT 1 FROM media m WHERE m.server=w.server AND m.item=w.item)",
+            AND NOT EXISTS(SELECT 1 FROM media m WHERE m.server=w.server AND m.item=w.item)
+            AND w.revision > COALESCE((SELECT s.revision FROM library_snapshots s WHERE s.server=w.server AND s.library=w.library), 0)",
         )?;
         let rows = stmt.query_map(params![key, library], |row| row.get::<_, String>(0))?;
         rows.map(|row| serde_json::from_str(&row?).context("Invalid cached metadata")).collect()
@@ -221,7 +315,8 @@ impl Cache {
             "SELECT COALESCE(w.metadata,m.metadata) FROM media m LEFT JOIN playback_watch w
             ON m.server=w.server AND m.item=w.item WHERE m.server=?1
             UNION ALL SELECT w.metadata FROM playback_watch w WHERE w.server=?1
-            AND NOT EXISTS(SELECT 1 FROM media m WHERE m.server=w.server AND m.item=w.item)",
+            AND NOT EXISTS(SELECT 1 FROM media m WHERE m.server=w.server AND m.item=w.item)
+            AND w.revision > COALESCE((SELECT s.revision FROM library_snapshots s WHERE s.server=w.server AND s.library=w.library), 0)",
         )?;
         let rows = stmt.query_map([serde_json::to_string(server)?], |row| row.get::<_, String>(0))?;
         rows.map(|row| serde_json::from_str(&row?).context("Invalid cached metadata")).collect()
@@ -266,17 +361,18 @@ impl Cache {
             ],
         )?;
         let server = serde_json::to_string(&item.id.server)?;
+        let mut update_watch =
+            tx.prepare_cached("UPDATE playback_watch SET metadata=?4, revision=?3 WHERE server=?1 AND item=?2 AND revision<=?3")?;
+        let mut upsert_snap = tx.prepare_cached(
+            "INSERT INTO item_snapshots VALUES (?1,?2,?3)
+            ON CONFLICT(server,item) DO UPDATE SET revision=MAX(revision,excluded.revision)",
+        )?;
         for media in std::iter::once(item).chain(children.iter()) {
-            tx.execute(
-                "UPDATE playback_watch SET metadata=?4, revision=?3 WHERE server=?1 AND item=?2 AND revision<=?3",
-                params![server, media.id.id, revision, serde_json::to_string(media)?],
-            )?;
-            tx.execute(
-                "INSERT INTO item_snapshots VALUES (?1,?2,?3)
-                ON CONFLICT(server,item) DO UPDATE SET revision=MAX(revision,excluded.revision)",
-                params![server, media.id.id, revision],
-            )?;
+            update_watch.execute(params![server, media.id.id, revision, serde_json::to_string(media)?])?;
+            upsert_snap.execute(params![server, media.id.id, revision])?;
         }
+        drop(update_watch);
+        drop(upsert_snap);
         tx.commit()?;
         Ok(())
     }
@@ -285,15 +381,16 @@ impl Cache {
     pub fn detail_ratings(&self) -> Result<Vec<MediaItem>> {
         let mut statement = self.db.prepare("SELECT metadata FROM details")?;
         let rows = statement.query_map([], |r| r.get::<_, String>(0))?;
-        rows.filter_map(|row| match row {
-            Ok(body) => match serde_json::from_str::<MediaItem>(&body) {
-                Ok(item) if !item.metadata.ratings.is_empty() => Some(Ok(item)),
-                Ok(_) => None,
-                Err(e) => Some(Err(e.into())),
-            },
-            Err(e) => Some(Err(e.into())),
-        })
-        .collect()
+        let mut out = Vec::new();
+        for row in rows {
+            let body = row?;
+            if let Ok(item) = serde_json::from_str::<MediaItem>(&body)
+                && !item.metadata.ratings.is_empty()
+            {
+                out.push(item);
+            }
+        }
+        Ok(out)
     }
     pub fn details(&self, id: &ItemId) -> Result<Option<(MediaItem, Vec<MediaItem>)>> {
         let server = serde_json::to_string(&id.server)?;
@@ -306,16 +403,12 @@ impl Cache {
         let Some((metadata, children)) = row else { return Ok(None) };
         let mut item: MediaItem = serde_json::from_str(&metadata)?;
         let mut children: Vec<MediaItem> = serde_json::from_str(&children)?;
-        let mut stmt = self.db.prepare("SELECT metadata FROM playback_watch WHERE server=?1")?;
-        let rows = stmt.query_map([server], |r| r.get::<_, String>(0))?;
-        let mut watches = std::collections::HashMap::new();
-        for row in rows {
-            let played: MediaItem = serde_json::from_str(&row?)?;
-            watches.insert(played.id, played.watch);
-        }
+        let mut stmt = self.db.prepare_cached("SELECT metadata FROM playback_watch WHERE server=?1 AND item=?2")?;
         for media in std::iter::once(&mut item).chain(children.iter_mut()) {
-            if let Some(watch) = watches.get(&media.id) {
-                media.watch = watch.clone();
+            if let Some(body) = stmt.query_row(params![&server, &media.id.id], |r| r.get::<_, String>(0)).optional()?
+                && let Ok(played) = serde_json::from_str::<MediaItem>(&body)
+            {
+                media.watch = played.watch;
             }
         }
         Ok(Some((item, children)))
@@ -451,6 +544,31 @@ mod tests {
         assert_eq!(cache.items(&jelly, "movies")?[0].title, "Jellyfin");
         assert!(cache.replace_library(&plex, "movies", &[item(&jelly, "Wrong server")]).is_err());
         assert_eq!(Reconciliation::default(), Reconciliation::Disabled);
+        Ok(())
+    }
+    #[test]
+    fn patch_preserves_unchanged_watch_and_deletes_are_not_zombies() -> Result<()> {
+        let mut cache = Cache::from_connection(Connection::open_in_memory()?)?;
+        let server = ServerId { provider: ProviderKind::Plex, id: "server".into() };
+        let mut a = item(&server, "Movie A");
+        a.id.id = "a".into();
+        let mut b = item(&server, "Movie B");
+        b.id.id = "b".into();
+        cache.replace_library_since(&server, "movies", &[a.clone(), b.clone()], 5)?;
+        let mut b_prog = b.clone();
+        b_prog.watch.position_ms = 55_000;
+        cache.record_playback(&b_prog, 10)?;
+        // Patching only A must keep B's local watch overlay.
+        a.title = "Movie A2".into();
+        cache.patch_library_since(&server, "movies", &[a.clone()], None, 15)?;
+        let items = cache.items(&server, "movies")?;
+        assert_eq!(items.iter().find(|i| i.id.id == "b").unwrap().watch.position_ms, 55_000);
+        // Full replace without B must NOT resurrect B as a zombie.
+        cache.replace_library_since(&server, "movies", &[a], 20)?;
+        assert_eq!(cache.items(&server, "movies")?.len(), 1);
+        assert_eq!(cache.all_items(&server)?.len(), 1);
+        cache.prune_libraries(&server, &[])?;
+        assert!(cache.all_items(&server)?.is_empty());
         Ok(())
     }
 }

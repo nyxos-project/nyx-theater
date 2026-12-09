@@ -79,14 +79,37 @@ fn card(i: &MediaItem) -> Value {
     })
 }
 
-/// The next episode of `show` to play: the first unwatched one, in order.
+/// The next episode of `show` to play: any in-progress episode first, otherwise the first unwatched one in order.
 pub fn next_up(show: &MediaItem) -> Option<MediaItem> {
     let mut episodes: Vec<MediaItem> = servers::matching(|i| i.kind == MediaKind::Episode && i.series.as_ref() == Some(&show.id))
         .into_iter()
         .map(servers::latest_watch)
         .collect();
     episodes.sort_by_key(|e| (e.season_number.unwrap_or(0) == 0, e.season_number, e.episode_number));
-    episodes.into_iter().find(|e| !e.watch.watched)
+    episodes
+        .iter()
+        .filter(|e| e.resume_ms() > 0)
+        .max_by_key(|e| e.watch.updated_at)
+        .cloned()
+        .or_else(|| episodes.into_iter().find(|e| !e.watch.watched))
+}
+
+fn next_up_in_season(season: &MediaItem) -> Option<MediaItem> {
+    let mut episodes: Vec<MediaItem> = servers::matching(|i| {
+        i.kind == MediaKind::Episode
+            && (i.parent.as_ref() == Some(&season.id)
+                || (season.series.is_some() && i.series == season.series && i.season_number == season.season_number))
+    })
+    .into_iter()
+    .map(servers::latest_watch)
+    .collect();
+    episodes.sort_by_key(|e| (e.season_number, e.episode_number));
+    episodes
+        .iter()
+        .filter(|e| e.resume_ms() > 0)
+        .max_by_key(|e| e.watch.updated_at)
+        .cloned()
+        .or_else(|| episodes.into_iter().find(|e| !e.watch.watched))
 }
 
 pub fn handle(name: &str, args: Value) -> Result<Value, String> {
@@ -94,6 +117,9 @@ pub fn handle(name: &str, args: Value) -> Result<Value, String> {
         "theater.search" => {
             let q = text(&args, "query")?.to_lowercase();
             let words: Vec<&str> = q.split_whitespace().collect();
+            if words.is_empty() {
+                return Err("search query cannot be empty".into());
+            }
             let mut found: Vec<MediaItem> = servers::matching(|i| {
                 matches!(i.kind, MediaKind::Movie | MediaKind::Series | MediaKind::Episode) && {
                     let hay = format!("{} {}", i.title, i.tv.series_title.as_deref().unwrap_or("")).to_lowercase();
@@ -107,11 +133,11 @@ pub fn handle(name: &str, args: Value) -> Result<Value, String> {
         }
         "theater.continue_watching" => {
             let mut items: Vec<MediaItem> =
-                servers::matching(|i| matches!(i.kind, MediaKind::Movie | MediaKind::Episode) && i.resume_ms() > 0)
+                servers::matching(|i| matches!(i.kind, MediaKind::Movie | MediaKind::Episode))
                     .into_iter()
-                .map(servers::latest_watch)
-                .filter(|i| i.resume_ms() > 0)
-                .collect();
+                    .map(servers::latest_watch)
+                    .filter(|i| i.resume_ms() > 0)
+                    .collect();
             items.sort_by_key(|i| std::cmp::Reverse(i.watch.updated_at));
             items.truncate(10);
             Ok(json!({"titles": items.iter().map(card).collect::<Vec<_>>(), "untrusted_content": true}))
@@ -123,8 +149,9 @@ pub fn handle(name: &str, args: Value) -> Result<Value, String> {
             let item = find(&args)?;
             let target = match item.kind {
                 MediaKind::Series => next_up(&item).ok_or("every episode of that show is watched")?,
+                MediaKind::Season => next_up_in_season(&item).ok_or("every episode of that season is watched")?,
                 MediaKind::Movie | MediaKind::Episode => item,
-                _ => return Err("only movies, shows and episodes play".into()),
+                _ => return Err("only movies, shows, seasons and episodes play".into()),
             };
             let from_start = args["from_start"].as_bool().unwrap_or(false);
             if !library::play_item(&target, from_start) {

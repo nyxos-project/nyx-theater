@@ -52,7 +52,9 @@ pub fn connection_state() -> crate::servers::ConnectionState {
     STATE.with(|s| {
         let s = s.borrow();
         let connected = s.client.is_some();
-        let message = if let Some(error) = &s.error {
+        let message = if !connected && s.error.as_deref() == Some("Server is offline") {
+            "Jellyfin is offline · cached titles remain available".into()
+        } else if let Some(error) = &s.error {
             format!("Jellyfin: {error}")
         } else if connected && s.busy {
             "Jellyfin connected · loading library…".into()
@@ -85,6 +87,10 @@ pub fn cancel() {
         s.busy = false;
     })
 }
+enum SyncOutcome {
+    Incremental { changed: Vec<MediaItem>, continuing: Vec<MediaItem> },
+    Full(Vec<MediaItem>),
+}
 // Short-lived channel messages; the large one (a client and its libraries) comes once.
 #[allow(clippy::large_enum_variant)]
 enum Update {
@@ -93,7 +99,7 @@ enum Update {
     Cached(Vec<MediaItem>),
     Ready(Client, Vec<Library>),
     Batch(Vec<MediaItem>),
-    Finished(Result<Vec<MediaItem>, ProviderError>),
+    Finished(Result<SyncOutcome, ProviderError>),
 }
 fn scope(items: &mut [MediaItem], known: &[MediaItem]) {
     let libraries: std::collections::HashMap<_, _> = known.iter().map(|i| (&i.id, &i.library_id)).collect();
@@ -113,6 +119,10 @@ pub fn start() {
 pub fn refresh() {
     sync(true);
 }
+struct IncrementalDelta {
+    changed: Vec<MediaItem>,
+    counts: Vec<u64>,
+}
 /// What changed in `library` since `since`, without re-reading or rewriting unchanged
 /// rows in SQLite; None when something was removed and only a full fetch will do.
 /// Jellyfin counts a library's titles as one kind.
@@ -123,7 +133,7 @@ fn incremental(
     marks: &nyx_media_cache::SyncMarks,
     since: i64,
     cancelled: &AtomicBool,
-) -> Result<Option<(Vec<MediaItem>, Vec<u64>)>, ProviderError> {
+) -> Result<Option<IncrementalDelta>, ProviderError> {
     let mut changed = vec![];
     for field in [nyx_jellyfin::ChangeField::Metadata, nyx_jellyfin::ChangeField::Watched] {
         let mut next = None;
@@ -142,6 +152,7 @@ fn incremental(
             }
         }
     }
+    let changed = crate::sync::dedup_changed(changed);
     let mut existing = cache
         .item_ids(client.server_id(), &library.id)
         .map_err(|_| ProviderError::Failed("Could not read the Jellyfin library cache".into()))?;
@@ -152,7 +163,7 @@ fn incremental(
         }
     }
     let now = vec![client.count(&library.id)?];
-    Ok(crate::sync::nothing_removed(&marks.counts, &now, &[added]).then_some((changed, now)))
+    Ok(crate::sync::nothing_removed(&marks.counts, &now, &[added]).then_some(IncrementalDelta { changed, counts: now }))
 }
 fn sync(full: bool) {
     let Some(settings) = prefs::get().jellyfin else { return };
@@ -179,9 +190,14 @@ fn sync(full: bool) {
                 ));
             }
             let libraries = client.list_libraries()?;
+            let keep: Vec<&str> = libraries.iter().map(|l| l.id.as_str()).collect();
+            let _ = cache.prune_libraries(client.server_id(), &keep);
             publish(Update::Ready(client.clone(), libraries.clone()))?;
             let continuing = client.continue_page().map(|page| page.items).unwrap_or_default();
-            publish(Update::Batch(continuing.clone()))?;
+            let mut all_incremental = true;
+            let mut inc_changed = Vec::new();
+            let mut inc_libraries = Vec::new();
+            let mut skipped_libraries = Vec::new();
             let mut all = vec![];
             for library in &libraries {
                 let marks = cache.sync_marks(client.server_id(), &library.id).ok().flatten();
@@ -189,12 +205,12 @@ fn sync(full: bool) {
                 let loaded = (|| {
                     if let (crate::sync::Plan::Since(since), Some(marks)) =
                         (crate::sync::plan(marks.as_ref(), 1, sync_started, full), &marks)
-                        && let Some((changed, counts)) = incremental(&client, &cache, library, marks, since, &cancelled)?
+                        && let Some(delta) = incremental(&client, &cache, library, marks, since, &cancelled)?
                     {
-                        if !changed.is_empty() {
-                            publish(Update::Batch(changed.clone()))?;
+                        if !delta.changed.is_empty() {
+                            publish(Update::Batch(delta.changed.clone()))?;
                         }
-                        return Ok((changed, counts, false));
+                        return Ok((delta.changed, delta.counts, false));
                     }
                     let mut items = vec![];
                     let mut pending = vec![];
@@ -229,38 +245,75 @@ fn sync(full: bool) {
                     // One library failing keeps the others; its cached titles stay.
                     Err(e) => {
                         publish(Update::Skipped(library.title.clone(), e.to_string()))?;
-                        all.extend(cache.items(client.server_id(), &library.id).unwrap_or_default());
+                        if all_incremental {
+                            skipped_libraries.push(library.id.clone());
+                        } else {
+                            all.extend(cache.items(client.server_id(), &library.id).unwrap_or_default());
+                        }
                         continue;
                     }
                 };
                 if was_full {
+                    let new_marks = nyx_media_cache::SyncMarks { synced_at: sync_started, full_at: sync_started, counts };
                     cache
-                        .replace_library_since(client.server_id(), &library.id, &items, started)
+                        .replace_library_with_marks(client.server_id(), &library.id, &items, started, Some(&new_marks))
                         .map_err(|_| ProviderError::Failed("Could not save the Jellyfin library cache".into()))?;
+                    if all_incremental {
+                        for prev in inc_libraries.iter().chain(skipped_libraries.iter()) {
+                            all.extend(cache.items(client.server_id(), prev).unwrap_or_default());
+                        }
+                        inc_changed.clear();
+                        inc_libraries.clear();
+                        skipped_libraries.clear();
+                        all_incremental = false;
+                    }
                     all.extend(items);
                 } else {
+                    let full_at = marks.map_or(sync_started, |m| m.full_at);
+                    let new_marks = nyx_media_cache::SyncMarks { synced_at: sync_started, full_at, counts };
                     cache
-                        .patch_library_since(client.server_id(), &library.id, &items, None, started)
+                        .patch_library_with_marks(client.server_id(), &library.id, &items, None, started, Some(&new_marks))
                         .map_err(|_| ProviderError::Failed("Could not save the Jellyfin library cache".into()))?;
-                    all.extend(cache.items(client.server_id(), &library.id).unwrap_or_default());
+                    if all_incremental {
+                        inc_changed.extend(items);
+                        inc_libraries.push(library.id.clone());
+                    } else {
+                        all.extend(cache.items(client.server_id(), &library.id).unwrap_or_default());
+                    }
                 }
-                let full_at = if was_full { sync_started } else { marks.map_or(sync_started, |m| m.full_at) };
-                let _ = cache.set_sync_marks(
-                    client.server_id(),
-                    &library.id,
-                    &nyx_media_cache::SyncMarks { synced_at: sync_started, full_at, counts },
-                );
+            }
+            if all_incremental {
+                inc_changed.extend(cache.playback_since(client.server_id(), started).map_err(|_| ProviderError::InvalidResponse)?);
+                return Ok(SyncOutcome::Incremental { changed: inc_changed, continuing });
             }
             let mut continuing = continuing;
             scope(&mut continuing, &all);
             let mut catalog = Catalog::default();
             catalog.merge(all);
-            let known: std::collections::HashSet<_> = catalog.items.iter().map(|i| i.id.clone()).collect();
-            let new: Vec<_> = continuing.into_iter().filter(|item| !known.contains(&item.id)).collect();
-            catalog.merge(new);
-            let overlays = cache.playback_since(client.server_id(), started).map_err(|_| ProviderError::InvalidResponse)?;
-            catalog.merge(overlays);
-            Ok(catalog.items)
+            let mut positions: std::collections::HashMap<_, _> =
+                catalog.items.iter().enumerate().map(|(i, item)| (item.id.clone(), i)).collect();
+            for item in continuing {
+                if let Some(&idx) = positions.get(&item.id) {
+                    let existing = &catalog.items[idx].watch;
+                    if item.watch.updated_at > existing.updated_at
+                        || (item.watch.updated_at == existing.updated_at && item.watch.position_ms > existing.position_ms)
+                    {
+                        catalog.items[idx].watch = item.watch;
+                    }
+                } else {
+                    positions.insert(item.id.clone(), catalog.items.len());
+                    catalog.items.push(item);
+                }
+            }
+            for overlay in cache.playback_since(client.server_id(), started).map_err(|_| ProviderError::InvalidResponse)? {
+                if let Some(&idx) = positions.get(&overlay.id) {
+                    catalog.items[idx].watch = overlay.watch;
+                } else {
+                    positions.insert(overlay.id.clone(), catalog.items.len());
+                    catalog.items.push(overlay);
+                }
+            }
+            Ok(SyncOutcome::Full(catalog.items))
         })();
         let _ = publish(Update::Finished(result));
     });
@@ -292,11 +345,18 @@ fn sync(full: bool) {
                             user_id: client.user_id().into(),
                         })
                     });
-                    STATE.with(|s| s.borrow_mut().client = Some(client));
+                    let had_items = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        s.client = Some(client);
+                        !s.catalog.items.is_empty()
+                    });
                     connected = true;
                     crate::artwork::retry_visible();
                     crate::playlists::on_connection_changed();
                     window::status("Jellyfin connected · loading libraries…");
+                    if had_items {
+                        continue;
+                    }
                 }
                 Update::Batch(mut items) => {
                     STATE.with(|s| {
@@ -312,8 +372,40 @@ fn sync(full: bool) {
                 }
                 Update::Finished(result) => {
                     STATE.with(|s| s.borrow_mut().busy = false);
+                    let mut needs_refresh = true;
                     match result {
-                        Ok(items) => {
+                        Ok(SyncOutcome::Incremental { changed, mut continuing }) => {
+                            needs_refresh = STATE.with(|s| {
+                                let mut state = s.borrow_mut();
+                                scope(&mut continuing, &state.catalog.items);
+                                let mut any = state.catalog.finish_incremental(&server, changed, None, started);
+                                let mut extra = Vec::new();
+                                for item in continuing {
+                                    if state.catalog.watch.get(&item.id).is_some_and(|(rev, _)| *rev > started) {
+                                        continue;
+                                    }
+                                    if let Some(pos) = state.catalog.items.iter().position(|i| i.id == item.id) {
+                                        let existing = &mut state.catalog.items[pos];
+                                        if item.watch.updated_at > existing.watch.updated_at
+                                            || (item.watch.updated_at == existing.watch.updated_at
+                                                && item.watch.position_ms > existing.watch.position_ms)
+                                        {
+                                            existing.watch = item.watch;
+                                            any = true;
+                                        }
+                                    } else {
+                                        extra.push(item);
+                                    }
+                                }
+                                if !extra.is_empty() {
+                                    state.catalog.merge(extra);
+                                    any = true;
+                                }
+                                any
+                            });
+                            window::status("Jellyfin libraries updated");
+                        }
+                        Ok(SyncOutcome::Full(items)) => {
                             STATE.with(|s| s.borrow_mut().catalog.finish(&server, items, started));
                             crate::trim_heap();
                             window::status("Jellyfin libraries updated")
@@ -326,6 +418,10 @@ fn sync(full: bool) {
                             window::status(&format!("{error} · keeping loaded and cached Jellyfin titles"))
                         }
                     }
+                    if needs_refresh {
+                        library::refresh();
+                    }
+                    break;
                 }
             }
             shown = std::time::Instant::now();
@@ -339,8 +435,12 @@ fn sync(full: bool) {
 pub fn disconnect() {
     let Some(settings) = prefs::get().jellyfin else { return };
     let (generation, _) = begin();
+    let server = settings.server.clone();
     nyx_core::cmd::background(
-        move || credentials::delete_for("jellyfin", &settings.address),
+        move || {
+            let _ = servers::database().map(|mut db| db.delete_server(&server));
+            credentials::delete_for("jellyfin", &settings.address)
+        },
         move |result| {
             if STATE.with(|s| s.borrow().generation) != generation {
                 return;
@@ -348,13 +448,17 @@ pub fn disconnect() {
             STATE.with(|s| s.borrow_mut().busy = false);
             match result {
                 Ok(()) => {
-                    window::stop_server(&settings_server());
+                    window::stop_server(&settings.server);
                     prefs::update(|p| p.jellyfin = None);
+                    window::update_servers();
                     STATE.with(|s| {
                         let mut s = s.borrow_mut();
                         s.catalog = Catalog::default();
-                        s.client = None
+                        s.client = None;
+                        s.error = None;
                     });
+                    crate::playlists::on_connection_changed();
+                    crate::settings::refresh_if_open();
                     library::refresh();
                     window::status("Jellyfin disconnected")
                 }
@@ -362,13 +466,6 @@ pub fn disconnect() {
             }
         },
     );
-}
-fn settings_server() -> ServerId {
-    // Settings can be gone by the time a worker reports back; no server is no match.
-    prefs::get()
-        .jellyfin
-        .map(|j| j.server)
-        .unwrap_or_else(|| nyx_media_model::ServerId { provider: nyx_media_model::ProviderKind::Jellyfin, id: String::new() })
 }
 pub fn connect_dialog() {
     let (dialog, card) = crate::widgets::dialog("Connect Jellyfin", 520);
@@ -413,10 +510,10 @@ pub fn connect_dialog() {
     let weak = dialog.downgrade();
     connect.connect_clicked(move |button| {
         let address = address.text().to_string();
-        let username = username.text().to_string();
+        let username = username.text().trim().to_owned();
         let secret = password.text().to_string();
         password.set_text("");
-        if username.trim().is_empty() {
+        if username.is_empty() {
             message.set_text("Enter your Jellyfin username.");
             return;
         }
@@ -445,9 +542,18 @@ pub fn connect_dialog() {
                 match result {
                     Ok((client, libraries)) => {
                         let server = client.server_id().clone();
-                        let changed = prefs::get().jellyfin.is_some_and(|p| p.server != server || p.user_id != client.user_id());
-                        if changed {
-                            window::stop_server(&settings_server());
+                        let old = prefs::get().jellyfin;
+                        let changed = old.as_ref().is_some_and(|p| p.server != server || p.user_id != client.user_id());
+                        if changed && let Some(old) = old {
+                            window::stop_server(&old.server);
+                            let old_addr = old.address;
+                            let old_server = old.server;
+                            std::thread::spawn(move || {
+                                let _ = credentials::delete_for("jellyfin", &old_addr);
+                                if let Ok(mut db) = servers::database() {
+                                    let _ = db.delete_server(&old_server);
+                                }
+                            });
                             STATE.with(|s| s.borrow_mut().catalog = Catalog::default())
                         }
                         prefs::update(|p| {
@@ -462,6 +568,8 @@ pub fn connect_dialog() {
                         STATE.with(|s| s.borrow_mut().client = Some(client));
                         dialog.close();
                         nyx_ui::settings_card::close();
+                        crate::playlists::on_connection_changed();
+                        window::update_servers();
                         refresh();
                     }
                     Err(error) => {
