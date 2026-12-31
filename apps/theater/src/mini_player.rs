@@ -10,6 +10,12 @@ use std::{
 };
 
 const WIDTH: i32 = 320;
+thread_local! { static CARD: RefCell<glib::WeakRef<gtk::Box>> = RefCell::new(glib::WeakRef::new()); }
+
+/// How far up the window's corner the card reaches, with room above it; 0 when hidden.
+pub fn height() -> i32 {
+    CARD.with(|c| c.borrow().upgrade()).filter(|c| c.is_visible()).map_or(0, |c| c.height() + 32)
+}
 
 pub fn build(overlay: &gtk::Overlay, player: &Rc<RefCell<Playback>>) {
     let card = widgets::vbox(0);
@@ -41,7 +47,7 @@ pub fn build(overlay: &gtk::Overlay, player: &Rc<RefCell<Playback>>) {
     video.set_cursor_from_name(Some("pointer"));
     video.set_tooltip_text(Some("Return to playback"));
     let open = gtk::GestureClick::new();
-    open.connect_released(|_, _, _, _| window::navigate("playing"));
+    open.connect_released(|_, _, _, _| window::enter_player());
     video.add_controller(open);
     card.append(&video);
 
@@ -113,6 +119,7 @@ pub fn build(overlay: &gtk::Overlay, player: &Rc<RefCell<Playback>>) {
     });
 
     overlay.add_overlay(&card);
+    CARD.with(|c| *c.borrow_mut() = card.downgrade());
     let weak_card = card.downgrade();
     let weak_player = Rc::downgrade(player);
     glib::timeout_add_local(Duration::from_millis(500), move || {
@@ -122,9 +129,8 @@ pub fn build(overlay: &gtk::Overlay, player: &Rc<RefCell<Playback>>) {
         }
         let p = player.borrow();
         let loaded = p.has_video();
-        crate::inhibit::set_playing(loaded && !p.paused);
-        let full = window::window().is_some_and(|w| w.is_fullscreen());
-        let shown = loaded && !full && window::page() != "playing";
+        crate::inhibit::set_playing(p.is_active());
+        let shown = loaded && window::page() != "playing";
         card.set_visible(shown);
         if !shown {
             return glib::ControlFlow::Continue;

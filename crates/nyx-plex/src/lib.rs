@@ -538,10 +538,12 @@ impl Client {
                 duration_ms: None,
                 part_end_ms: None,
                 burned_subtitle: None,
+            markers: vec![],
             }
         };
         source.stream_offset_ms = if request.mode == PlaybackMode::Transcode { clamped } else { start };
         source.duration_ms = has_duration.then_some(total);
+        source.markers = item.metadata.markers;
         source.part_end_ms = (version.parts.len() > 1).then_some(start + durations[index]);
         Ok(source)
     }
@@ -590,6 +592,7 @@ impl Client {
             duration_ms: None,
             part_end_ms: None,
             burned_subtitle: None,
+            markers: vec![],
         })
     }
     /// Idempotent cleanup of this playback's UUID, never a server-wide stop.
@@ -1003,6 +1006,7 @@ mod tests {
                     {
                         let mut value = movie();
                         value["viewCount"] = serde_json::json!(if watched { 1 } else { 0 });
+                        value["Marker"] = serde_json::json!([{"type":"credits","startTimeOffset":500000,"endTimeOffset":590000}]);
                         (200, serde_json::json!({"MediaContainer":{"Metadata":[value]}}))
                     }
                 } else if path.starts_with("/video/:/transcode/universal/decision?") {
@@ -1068,6 +1072,8 @@ mod tests {
             .unwrap();
         let url = Url::parse(&source.url).unwrap();
         assert_eq!(url.path(), "/library/parts/8/file.mkv");
+        assert_eq!(source.markers.len(), 1);
+        assert_eq!(source.markers[0].kind, Some(MarkerKind::Credits));
         assert_eq!(url.query_pairs().find(|(k, _)| k == "X-Plex-Token").unwrap().1, "fixture-token");
         assert!(source.headers.is_empty());
         client

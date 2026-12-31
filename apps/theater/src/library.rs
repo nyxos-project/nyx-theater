@@ -1311,7 +1311,7 @@ pub fn watch_changed(id: nyx_media_model::ItemId, watch: nyx_media_model::WatchS
         WATCH_FULL.set(true);
     }
     WATCH_DIRTY.with(|dirty| dirty.set(true));
-    if prefs::get().last_section == "playing" || WATCH_WAITING.with(Cell::get) {
+    if window::page() == "playing" || WATCH_WAITING.with(Cell::get) {
         return;
     }
     let since = WATCH_REFRESHED.with(Cell::get).map(|t| t.elapsed().as_secs());
@@ -1320,7 +1320,7 @@ pub fn watch_changed(id: nyx_media_model::ItemId, watch: nyx_media_model::WatchS
             WATCH_WAITING.with(|w| w.set(true));
             glib::timeout_add_seconds_local_once((WATCH_REFRESH_SECS - s) as u32, || {
                 WATCH_WAITING.with(|w| w.set(false));
-                if prefs::get().last_section != "playing" {
+                if window::page() != "playing" {
                     WATCH_REFRESHED.with(|t| t.set(Some(std::time::Instant::now())));
                     refresh_watch();
                 }
@@ -2988,6 +2988,7 @@ pub(crate) fn fit_dropdown(dd: &gtk::DropDown) {
     dd.set_factory(Some(&factory));
 }
 #[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
 enum PlaybackChoice {
     Automatic(String),
     Source(MediaItem, String),
@@ -3099,6 +3100,7 @@ pub fn try_next_source(position_ms: u64) -> bool {
 }
 fn start_choice(item: &MediaItem, choice: &PlaybackChoice, from_start: bool, mode: &str) {
     crate::playlists::clear_queue();
+    window::enter_player();
     start_selected(item, choice, from_start, mode);
 }
 /// The episode after `episode` in its series, on the same server: the next number in
@@ -3131,20 +3133,15 @@ fn episode_neighbor(episode: &MediaItem, delta: isize) -> Option<MediaItem> {
     }
 }
 
-/// After an episode ends: offer the next one, playing it after a countdown.
-pub fn up_next(finished: &MediaItem) {
-    if prefs::get().autoplay_next
-        && let Some(next) = next_episode(finished)
-    {
-        if crate::window::up_next_dismissed() {
-            return;
-        }
-        if prefs::get().up_next_seconds == 0 {
-            play_queued(&next);
-        } else {
-            crate::window::show_up_next(next);
-        }
+/// After an episode ends: offer the next one, playing it after a countdown. False when
+/// there's nothing to offer, or you've already said no.
+pub fn up_next(finished: &MediaItem) -> bool {
+    if !prefs::get().autoplay_next || crate::window::up_next_dismissed() {
+        return false;
     }
+    let Some(next) = next_episode(finished) else { return false };
+    crate::window::show_up_next(next);
+    true
 }
 
 fn episode_show(episode: &MediaItem) -> Option<MediaItem> {
@@ -3365,6 +3362,7 @@ pub fn play_item(item: &MediaItem, from_start: bool) -> bool {
     crate::playlists::clear_queue();
     match playback_choices(item).first() {
         Some((_, choice)) if resolve_choice(item, choice).is_some() => {
+            window::enter_player();
             start_selected(item, choice, from_start, "auto");
             true
         }
@@ -3372,6 +3370,8 @@ pub fn play_item(item: &MediaItem, from_start: bool) -> bool {
     }
 }
 
+/// Play what follows, or a playlist's entry, wherever you are: full screen if you're
+/// watching, in the mini-player if you're browsing.
 pub fn play_queued(item: &MediaItem) -> bool {
     if let Some((_, choice)) = playback_choices(item).first()
         && resolve_choice(item, choice).is_some()
@@ -3381,8 +3381,41 @@ pub fn play_queued(item: &MediaItem) -> bool {
     }
     false
 }
+/// The last title started, so a failed one can be tried again.
+#[derive(Clone)]
+struct Retry {
+    item: MediaItem,
+    choice: PlaybackChoice,
+    from_start: bool,
+    mode: String,
+    /// It played before failing, so trying again picks up where it stopped.
+    opened: bool,
+}
+thread_local! {static RETRY:RefCell<Option<Retry>>=const{RefCell::new(None)};}
+pub fn forget_retry() {
+    RETRY.with(|r| r.borrow_mut().take());
+}
+pub fn can_retry() -> bool {
+    RETRY.with(|r| r.borrow().is_some())
+}
+pub fn playback_opened() {
+    RETRY.with(|r| {
+        if let Some(r) = r.borrow_mut().as_mut() {
+            r.opened = true;
+        }
+    });
+}
+pub fn retry() {
+    if let Some(r) = RETRY.with(|r| r.borrow().clone()) {
+        start_selected(&r.item, &r.choice, r.from_start && !r.opened, &r.mode);
+    }
+}
 fn start_selected(item: &MediaItem, choice: &PlaybackChoice, from_start: bool, mode: &str) {
     clear_fallback();
+    RETRY.with(|r| {
+        *r.borrow_mut() =
+            Some(Retry { item: item.clone(), choice: choice.clone(), from_start, mode: mode.into(), opened: false })
+    });
     if let Some((source, version)) = resolve_choice(item, choice) {
         if let PlaybackChoice::Automatic(edition) = choice {
             let mut remaining = vec![];
@@ -3401,20 +3434,20 @@ fn start_selected(item: &MediaItem, choice: &PlaybackChoice, from_start: bool, m
         }
         start_playback(source, version, from_start, mode, None);
     } else {
-        window::status("No playable source is available for this edition.");
+        window::playback_failed("No playable source is available for this edition.");
     }
 }
 fn start_playback(item: MediaItem, version: String, from_start: bool, choice: &str, resume: Option<u64>) {
     let item = servers::latest_watch(item);
     let Some(client) = servers::client(&item.id.server) else {
-        window::status("This source is offline. Reconnect or choose another source.");
+        window::playback_failed("This source is offline. Reconnect or choose another source.");
         return;
     };
     if client.server_id() != &item.id.server {
-        window::status("The selected source is offline. Choose another source.");
+        window::playback_failed("The selected source is offline. Choose another source.");
         return;
     }
-    let Some(request_id) = window::begin_playback_request(item.id.server.clone()) else { return };
+    let Some(request_id) = window::begin_playback_request(item.id.server.clone(), &item.title) else { return };
     window::status(&format!("Opening {} video…", client.label()));
     let resume_ms = resume.unwrap_or(if from_start { 0 } else { item.resume_ms() });
     let mode = if choice == "transcode" { PlaybackMode::Transcode } else { PlaybackMode::Direct };
@@ -3440,7 +3473,7 @@ fn start_playback(item: MediaItem, version: String, from_start: bool, choice: &s
             Ok(source) => window::play_remote(source, item, client, resume_ms, version, auto_transcode, request_id),
             Err(e) => {
                 if window::accepts_playback_request(request_id) && !try_next_source(resume_ms) {
-                    window::status(&e.to_string());
+                    window::playback_failed(&e.to_string());
                 }
             }
         },
@@ -3503,7 +3536,7 @@ pub fn rerender_current() {
             .as_ref()
             .is_none_or(|(old_item, _, old_personal)| old_item != &item || *old_personal != personal)
     });
-    if changed && prefs::get().last_section == "details" {
+    if changed && window::page() == "details" {
         RENDERED.with(|r| r.borrow_mut().take());
         show_detail_cached(item);
     }
@@ -3650,7 +3683,7 @@ fn show_detail_cached(mut item: MediaItem) {
         move |children| {
             if DETAIL_GENERATION.with(|g| g.get()) == generation
                 && CURRENT.with(|c| c.borrow().as_ref().is_some_and(|i| i.id == item.id))
-                && prefs::get().last_section == "details"
+                && window::page() == "details"
             {
                 detail(item, children);
             }
@@ -3685,8 +3718,7 @@ pub fn begin_person() -> Option<(gtk::Box, u64)> {
 }
 
 pub fn play_trailer(item: &MediaItem) {
-    crate::playlists::clear_queue();
-    if !play_queued(item) {
+    if !play_item(item, false) {
         window::status("This trailer is unavailable from the current server.");
     }
 }

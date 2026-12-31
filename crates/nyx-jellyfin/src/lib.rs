@@ -487,16 +487,25 @@ impl Client {
                 duration_ms: None,
                 part_end_ms: None,
                 burned_subtitle: None,
+                markers: vec![],
             }
         };
         result.stream_offset_ms = if request.mode == PlaybackMode::Transcode { clamped } else { start };
         result.duration_ms = has_duration.then_some(total);
+        // Segments are timed within one file, so they'd be wrong for a film in parts.
+        if version.parts.len() == 1 {
+            result.markers = self.segments(&request.item);
+        }
         result.part_end_ms = (version.parts.len() > 1).then_some(start + durations[index]);
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(
             result.session_id.clone(),
             SessionPart { item: part.item, version: part.version_id, start, duration: durations[index] },
         );
         Ok(result)
+    }
+    /// Intro and credits times (Jellyfin 10.10 and later); none when the server has none.
+    fn segments(&self, item: &ItemId) -> Vec<Marker> {
+        self.get(&format!("MediaSegments/{}", item.id), &[]).map(|v| parse_segments(&v)).unwrap_or_default()
     }
     fn transcode_source(&self, request: &PlaybackRequest) -> Result<PlaybackSource> {
         let ticks = request.position_ms.checked_mul(10_000).ok_or_else(invalid)?;
@@ -546,6 +555,7 @@ impl Client {
             duration_ms: None,
             part_end_ms: None,
             burned_subtitle: request.burn_subtitle.filter(|index| *index >= 0),
+            markers: vec![],
         })
     }
     fn conversion_url(&self, value: &str, request: &PlaybackRequest, session: &str) -> Result<Url> {
@@ -1028,6 +1038,24 @@ impl MediaProvider for Client {
     }
 }
 
+fn parse_segments(value: &Value) -> Vec<Marker> {
+    value["Items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(64)
+        .filter_map(|segment| {
+            let kind = match segment["Type"].as_str()? {
+                "Intro" => MarkerKind::Intro,
+                "Outro" => MarkerKind::Credits,
+                _ => return None,
+            };
+            let (start_ms, end_ms) = (segment["StartTicks"].as_u64()? / 10_000, segment["EndTicks"].as_u64()? / 10_000);
+            (end_ms > start_ms).then_some(Marker { kind: Some(kind), start_ms, end_ms })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,7 +1150,7 @@ mod tests {
         let address = format!("http://{}/jf", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
             let mut watch_update: Option<Value> = None;
-            for _ in 0..28 {
+            for _ in 0..30 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1223,6 +1251,9 @@ mod tests {
                         assert!(matches!(query["startPositionTicks"].as_str(), "0" | "1234560000"));
                         (200, json!("1\n00:00:00,000 --> 00:00:01,000\nEnglish subtitle\n"))
                     }
+                    p if p == format!("MediaSegments/{MOVIE}") => {
+                        (200, json!({"Items":[{"Type":"Intro","StartTicks":50_000_000u64,"EndTicks":900_000_000u64}]}))
+                    }
                     "Videos/ActiveEncodings" => {
                         assert!(first.starts_with("DELETE "));
                         assert_eq!(query["deviceId"], "fixture-device");
@@ -1284,6 +1315,8 @@ mod tests {
         assert_eq!(query["api_key"], "fixture-token");
         assert_eq!(query["MediaSourceId"], "source-1");
         assert!(source.headers.is_empty());
+        assert_eq!(source.markers.len(), 1);
+        assert_eq!((source.markers[0].start_ms, source.markers[0].end_ms), (5000, 90000));
         assert_eq!(source.subtitles.len(), 2);
         assert!(source.subtitles[1].burn_in);
         let track = &source.subtitles[0];
@@ -1496,5 +1529,16 @@ mod tests {
         let mut value = movie();
         value["PartCount"] = json!(2);
         assert_eq!(parse_item(&value, &server, LIBRARY).unwrap().versions[0].parts.len(), 2);
+    }
+    #[test]
+    fn intro_and_credits_segments_become_markers() {
+        let segments = json!({"Items":[
+            {"Type":"Intro","StartTicks":100_000_000u64,"EndTicks":700_000_000u64},
+            {"Type":"Outro","StartTicks":9_000_000_000u64,"EndTicks":9_600_000_000u64},
+            {"Type":"Recap","StartTicks":0,"EndTicks":50_000_000u64},
+            {"Type":"Intro","StartTicks":700_000_000u64,"EndTicks":100_000_000u64}]});
+        let found: Vec<_> = parse_segments(&segments).iter().map(|m| (m.kind.unwrap(), m.start_ms, m.end_ms)).collect();
+        assert_eq!(found, [(MarkerKind::Intro, 10_000, 70_000), (MarkerKind::Credits, 900_000, 960_000)]);
+        assert!(parse_segments(&Value::Null).is_empty());
     }
 }

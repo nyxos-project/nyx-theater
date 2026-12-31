@@ -221,6 +221,8 @@ pub struct PlaybackSource {
     pub duration_ms: Option<u64>,
     pub part_end_ms: Option<u64>,
     pub burned_subtitle: Option<i64>,
+    /// Where the intro and credits are in the whole item, when the server knows.
+    pub markers: Vec<Marker>,
 }
 
 #[derive(Debug, Clone, Copy)]

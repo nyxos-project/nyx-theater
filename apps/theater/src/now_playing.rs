@@ -10,16 +10,131 @@ use std::{
 };
 
 thread_local! {
-    static SKIP_TRIGGER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static SKIP_TRIGGER: RefCell<Option<Rc<dyn Fn() -> bool>>> = const { RefCell::new(None) };
     static STATS_TOGGLE: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
-pub fn trigger_skip() {
-    SKIP_TRIGGER.with(|cb| {
-        if let Some(f) = cb.borrow().as_ref() {
-            f();
+/// What the player page shows.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Stage {
+    /// The video, with its controls.
+    Playing,
+    /// A title the server is still preparing.
+    Loading(String),
+    /// Why it couldn't play.
+    Failed(String),
+}
+type ShowStage = Rc<dyn Fn(&Stage)>;
+type Flash = Rc<dyn Fn(&str)>;
+thread_local! {
+    static STAGE: RefCell<Stage> = const { RefCell::new(Stage::Playing) };
+    static SHOW_STAGE: RefCell<Option<ShowStage>> = const { RefCell::new(None) };
+    static FLASH: RefCell<Option<Flash>> = const { RefCell::new(None) };
+    static LAYERS: RefCell<Option<(Vec<gtk::MenuButton>, glib::WeakRef<gtk::Box>)>> = const { RefCell::new(None) };
+}
+pub fn set_stage(stage: Stage) {
+    if STAGE.with(|s| s.replace(stage.clone())) == stage {
+        return;
+    }
+    let show = SHOW_STAGE.with(|s| s.borrow().clone());
+    if let Some(show) = show {
+        show(&stage);
+    }
+}
+/// Whether the loading or error screen is over the video.
+pub fn covered() -> bool {
+    STAGE.with(|s| *s.borrow() != Stage::Playing)
+}
+/// Say briefly, over the video, what a key just did.
+pub fn flash(text: &str) {
+    let flash = FLASH.with(|f| f.borrow().clone());
+    if let Some(flash) = flash {
+        flash(text);
+    }
+}
+/// Close the open menu, else the queue; false when neither is open.
+pub fn close_layer() -> bool {
+    LAYERS.with(|l| {
+        let l = l.borrow();
+        let Some((menus, drawer)) = l.as_ref() else { return false };
+        if let Some(menu) = menus.iter().find(|m| m.is_active()) {
+            menu.popdown();
+            return true;
         }
-    });
+        drawer.upgrade().filter(|d| d.is_visible()).is_some_and(|d| {
+            d.set_visible(false);
+            true
+        })
+    })
+}
+/// Whether the keyboard is in the queue at the side.
+pub fn drawer_focused() -> bool {
+    let focus = window::window().and_then(|w| gtk::prelude::GtkWindowExt::focus(&w));
+    let drawer = LAYERS.with(|l| l.borrow().as_ref().and_then(|(_, d)| d.upgrade()));
+    matches!((focus, drawer), (Some(f), Some(d)) if d.is_visible() && f.is_ancestor(&d))
+}
+pub fn seek_by(player: &Rc<RefCell<Playback>>, delta: f64) {
+    let p = player.borrow();
+    if !p.has_video() {
+        return;
+    }
+    let target = (p.position + delta).clamp(0.0, p.duration().max(0.0));
+    p.seek_by(delta);
+    flash(&format!("{}{} · {}", if delta < 0.0 { "−" } else { "+" }, controls::time(delta.abs()), controls::time(target)));
+}
+/// Move to the next audio or subtitle track; subtitles go through Off.
+pub fn cycle_track(player: &Rc<RefCell<Playback>>, kind: &str) {
+    let (tracks, sidecars) = {
+        let p = player.borrow();
+        let tracks: Vec<_> = p
+            .tracks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["type"].as_str() == Some(kind))
+            .map(|t| (t["id"].as_i64().unwrap_or_default(), track_label(t), t["selected"].as_bool() == Some(true)))
+            .collect();
+        (tracks, if kind == "sub" { p.sidecar_subtitles() } else { vec![] })
+    };
+    let count = tracks.len() + sidecars.len();
+    if count == 0 || (kind == "audio" && count == 1) {
+        flash(if kind == "sub" { "No subtitles" } else { "No other audio tracks" });
+        return;
+    }
+    let Some(next) = next_track(tracks.iter().position(|t| t.2), count, kind == "sub") else {
+        player.borrow_mut().choose_track("sid", "no");
+        flash("Subtitles off");
+        return;
+    };
+    if let Some((id, label, _)) = tracks.get(next) {
+        player.borrow_mut().choose_track(if kind == "sub" { "sid" } else { "aid" }, &id.to_string());
+        flash(label);
+    } else if let Some((id, label)) = sidecars.get(next - tracks.len()) {
+        Playback::select_external_subtitle(player, *id);
+        flash(label);
+    }
+}
+/// The track after `current`; None turns the kind off (only subtitles can be).
+fn next_track(current: Option<usize>, count: usize, can_be_off: bool) -> Option<usize> {
+    match current {
+        None => Some(0),
+        Some(i) if i + 1 < count => Some(i + 1),
+        Some(_) if can_be_off => None,
+        Some(_) => Some(0),
+    }
+}
+fn track_label(track: &serde_json::Value) -> String {
+    track["title"]
+        .as_str()
+        .or(track["lang"].as_str())
+        .map(String::from)
+        .unwrap_or_else(|| format!("Track {}", track["id"].as_i64().unwrap_or_default()))
+}
+
+/// Skip the intro or credits if that's on offer; false when it isn't.
+pub fn trigger_skip() -> bool {
+    let skip = SKIP_TRIGGER.with(|cb| cb.borrow().clone());
+    skip.is_some_and(|f| f())
 }
 
 pub fn toggle_stats() {
@@ -163,8 +278,19 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let subtitle = widgets::label("", "osd-subtitle");
     subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    top.append(&title);
-    top.append(&subtitle);
+    let heading_row = widgets::hbox(12);
+    let leave = nyx_ui::widgets::icon_button("go-previous-symbolic", "Back to browsing (Esc)");
+    leave.add_css_class("osd-button");
+    leave.set_valign(gtk::Align::Center);
+    leave.set_focus_on_click(false);
+    leave.connect_clicked(|_| window::leave_player());
+    heading_row.append(&leave);
+    let names = widgets::vbox(2);
+    names.set_hexpand(true);
+    names.append(&title);
+    names.append(&subtitle);
+    heading_row.append(&names);
+    top.append(&heading_row);
     overlay.add_overlay(&top);
 
     let flash_label = widgets::label("", "osd-flash");
@@ -240,8 +366,10 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
     let flash: Rc<dyn Fn(&str)> = {
         let label = flash_label.clone();
         let generation = flash_gen.clone();
+        let stage = overlay.downgrade();
         Rc::new(move |text: &str| {
-            if !label.is_mapped() {
+            // The label itself is hidden between messages, so ask the page.
+            if !stage.upgrade().is_some_and(|s| s.is_mapped()) {
                 return;
             }
             label.set_text(text);
@@ -257,12 +385,14 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         })
     };
 
+    FLASH.with(|f| *f.borrow_mut() = Some(flash.clone()));
+
     let seek = SeekWidgets::new();
     let options = prefs::get();
     let controls = OsdControls::new(&seek.root, options.volume, 1.0, options.muted);
-    controls.audio.set_tooltip_text(Some("Audio track"));
+    controls.audio.set_tooltip_text(Some("Audio track (A)"));
     controls.shape.set_tooltip_text(Some("Picture: shape and fill"));
-    controls.speed.set_tooltip_text(Some("Speed"));
+    controls.subs.set_tooltip_text(Some("Subtitles (S)"));
     controls.prev.connect_clicked(|_| crate::playlists::advance(-1));
     controls.next.connect_clicked(|_| crate::playlists::advance(1));
     controls.prev.set_sensitive(false);
@@ -284,8 +414,7 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
     let p = player.clone();
     controls.close.connect_clicked(move |_| {
         p.borrow_mut().close();
-        window::leave_fullscreen();
-        window::navigate("home");
+        window::leave_player();
     });
     let p = player.clone();
     controls.volume.connect_change_value(move |_, _, value| {
@@ -444,9 +573,10 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
     fill_menu(&controls.shape, move |content, pop| {
         content.append(&widgets::label("SHAPE", "popover-heading"));
         for (ratio, label) in [("-1", "As made"), ("16:9", "16:9"), ("4:3", "4:3"), ("2.35:1", "2.35:1"), ("1:1", "Square")] {
+            let selected = p.borrow().shape == ratio;
             let (p, pop) = (p.clone(), pop.clone());
-            content.append(&choice(label, "", false, move || {
-                p.borrow().set_string("video-aspect-override", ratio);
+            content.append(&choice(label, "", selected, move || {
+                p.borrow_mut().set_shape(ratio);
                 pop.popdown();
             }));
         }
@@ -474,7 +604,8 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         } else {
             100.0
         };
-        p.set_number("sub-pos", position.clamp(50.0, 100.0));
+        // Lifted clear of the controls, but never lower than where you put them.
+        p.set_number("sub-pos", position.min(prefs::get().sub_pos as f64).clamp(50.0, 100.0));
     });
     let (sleep, sleep_left) = crate::inhibit::install_button(player);
     let queue_btn = nyx_ui::widgets::icon_button("view-list-symbolic", "Queue & Episodes");
@@ -553,18 +684,20 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         sleep.insert_before(&row, Some(&controls.full));
         queue_btn.insert_before(&row, Some(&controls.full));
     }
+    let menus = vec![
+        controls.chapters.clone(),
+        controls.shape.clone(),
+        controls.speed.clone(),
+        controls.audio.clone(),
+        controls.subs.clone(),
+        sleep.clone(),
+    ];
+    LAYERS.with(|l| *l.borrow_mut() = Some((menus.clone(), drawer.downgrade())));
     let wake = controls::install_autohide(
         &overlay,
         &top,
         &controls.root,
-        vec![
-            controls.chapters.clone(),
-            controls.shape.clone(),
-            controls.speed.clone(),
-            controls.audio.clone(),
-            controls.subs.clone(),
-            sleep.clone(),
-        ],
+        menus,
         Rc::new(move || {
             weak.upgrade().is_some_and(|p| {
                 let p = p.borrow();
@@ -574,7 +707,7 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         place_subs,
     );
     let p = player.clone();
-    overlay.connect_unmap(move |_| p.borrow().set_number("sub-pos", 100.0));
+    overlay.connect_unmap(move |_| p.borrow().set_number("sub-pos", prefs::get().sub_pos as f64));
     let click = gtk::GestureClick::new();
     let p = player.clone();
     let toggled = Rc::new(Cell::new(false));
@@ -654,8 +787,16 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
     {
         let do_skip = perform_skip.clone();
         skip_btn.connect_clicked(move |_| do_skip());
-        let do_skip_kb = perform_skip.clone();
-        SKIP_TRIGGER.with(|slot| *slot.borrow_mut() = Some(do_skip_kb));
+        let (do_skip_kb, pill) = (perform_skip.clone(), skip_pill.downgrade());
+        SKIP_TRIGGER.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::new(move || {
+                let offered = pill.upgrade().is_some_and(|p| p.is_visible());
+                if offered {
+                    do_skip_kb();
+                }
+                offered
+            }));
+        });
         let (active_skip, dismissed_marker, countdown_start, skip_pill_w) = (
             active_skip.clone(),
             dismissed_marker.clone(),
@@ -718,7 +859,8 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         controls.root.set_visible(!p.title.is_empty());
         top.set_visible(!p.title.is_empty());
         let heading = osd_labels(&p.title, p.media());
-        let changed_title = *last_heading.borrow() != heading;
+        // An ended episode keeps its heading while the next one is offered.
+        let changed_title = *last_heading.borrow() != heading && (p.has_video() || p.title.is_empty());
         if changed_title {
             *dismissed_marker.borrow_mut() = None;
             *countdown_start.borrow_mut() = None;
@@ -789,8 +931,15 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
             *countdown_start.borrow_mut() = None;
             skip_pill.set_visible(false);
         }
+        // Above the "Up next" card when both are offered.
+        let lift = match window::up_next_height() {
+            0 => 96,
+            card => 96 + card + 12,
+        };
+        if skip_pill.margin_bottom() != lift {
+            skip_pill.set_margin_bottom(lift);
+        }
         let playing = p.loaded && !p.paused;
-        crate::inhibit::set_playing(playing);
         crate::inhibit::refresh_button(&sleep, &sleep_left);
         controls.play.set_icon_name(if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" });
         controls.play.set_tooltip_text(Some(if playing { "Pause (Space)" } else { "Play (Space)" }));
@@ -843,7 +992,15 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
             String::new()
         });
         if let Some(w) = window::window() {
-            controls.full.set_icon_name(if w.is_fullscreen() { "view-restore-symbolic" } else { "view-fullscreen-symbolic" });
+            let (icon, tip) = if w.is_fullscreen() {
+                ("view-restore-symbolic", "Back to browsing (F)")
+            } else {
+                ("view-fullscreen-symbolic", "Full screen (F)")
+            };
+            if controls.full.icon_name().as_deref() != Some(icon) {
+                controls.full.set_icon_name(icon);
+                controls.full.set_tooltip_text(Some(tip));
+            }
         }
         // Drop the borrow before wake or skip queries playback through the shared callback.
         let changed = last_paused.replace(p.paused) != p.paused || changed_title;
@@ -856,7 +1013,95 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         }
         glib::ControlFlow::Continue
     });
+    install_cover(&overlay);
     overlay
+}
+
+/// The screen over the video while a title is prepared, or when it can't play.
+fn install_cover(overlay: &gtk::Overlay) {
+    let cover = gtk::Overlay::new();
+    cover.add_css_class("theater-player-cover");
+    cover.set_visible(false);
+    let body = widgets::vbox(10);
+    body.set_halign(gtk::Align::Center);
+    body.set_valign(gtk::Align::Center);
+    body.set_margin_start(40);
+    body.set_margin_end(40);
+    let spinner = gtk::Spinner::new();
+    spinner.set_size_request(40, 40);
+    spinner.set_halign(gtk::Align::Center);
+    let icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    icon.set_pixel_size(36);
+    let title = widgets::label("", "osd-title");
+    let message = widgets::label("", "osd-subtitle");
+    for label in [&title, &message] {
+        label.set_xalign(0.5);
+        label.set_justify(gtk::Justification::Center);
+        label.set_wrap(true);
+        label.set_max_width_chars(60);
+    }
+    let actions = widgets::hbox(8);
+    actions.set_halign(gtk::Align::Center);
+    actions.set_margin_top(8);
+    let retry = gtk::Button::with_label("Try again");
+    retry.add_css_class("suggested-action");
+    retry.connect_clicked(|_| crate::library::retry());
+    let back = gtk::Button::with_label("Back");
+    back.connect_clicked(|_| window::leave_player());
+    actions.append(&back);
+    actions.append(&retry);
+    body.append(&spinner);
+    body.append(&icon);
+    body.append(&title);
+    body.append(&message);
+    body.append(&actions);
+    cover.set_child(Some(&body));
+    let leave = nyx_ui::widgets::icon_button("go-previous-symbolic", "Back to browsing (Esc)");
+    leave.add_css_class("osd-button");
+    leave.set_halign(gtk::Align::Start);
+    leave.set_valign(gtk::Align::Start);
+    leave.set_margin_start(44);
+    leave.set_margin_top(28);
+    leave.connect_clicked(|_| window::leave_player());
+    cover.add_overlay(&leave);
+    overlay.add_overlay(&cover);
+    let stage_w = overlay.downgrade();
+    let show: ShowStage = Rc::new(move |stage| {
+        let loading = matches!(stage, Stage::Loading(_));
+        spinner.set_spinning(loading);
+        spinner.set_visible(loading);
+        icon.set_visible(!loading);
+        actions.set_visible(!loading);
+        let had_focus = gtk::prelude::WidgetExt::root(&cover)
+            .and_then(|r| r.focus())
+            .is_some_and(|f| f.is_ancestor(&cover));
+        match stage {
+            Stage::Playing => {}
+            Stage::Loading(name) => {
+                title.set_text(name);
+                message.set_text("Opening…");
+            }
+            Stage::Failed(why) => {
+                title.set_text("This video can't be played");
+                message.set_text(why);
+                retry.set_visible(crate::library::can_retry());
+            }
+        }
+        cover.set_visible(*stage != Stage::Playing);
+        match stage {
+            Stage::Failed(_) if window::page() == "playing" => {
+                if retry.is_visible() { retry.grab_focus() } else { back.grab_focus() };
+            }
+            _ if had_focus => {
+                if let Some(stage) = stage_w.upgrade() {
+                    stage.grab_focus();
+                }
+            }
+            _ => {}
+        }
+    });
+    STAGE.with(|s| *s.borrow_mut() = Stage::Playing);
+    SHOW_STAGE.with(|s| *s.borrow_mut() = Some(show));
 }
 
 #[cfg(test)]
@@ -886,6 +1131,14 @@ mod tests {
             tv: TvContext::default(),
             metadata: Metadata::default(),
         }
+    }
+
+    #[test]
+    fn subtitles_cycle_through_off_and_audio_wraps() {
+        assert_eq!(next_track(None, 2, true), Some(0));
+        assert_eq!(next_track(Some(0), 2, true), Some(1));
+        assert_eq!(next_track(Some(1), 2, true), None);
+        assert_eq!(next_track(Some(1), 2, false), Some(0));
     }
 
     #[test]

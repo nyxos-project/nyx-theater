@@ -36,6 +36,8 @@ thread_local! {
     static NAV_FORWARD: RefCell<Vec<(String, Option<nyx_media_model::MediaItem>)>> = const { RefCell::new(Vec::new()) };
     static SEARCH_ORIGIN: RefCell<String> = RefCell::new(String::from("home"));
     static SEARCH_CLEARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the window was already full screen before the player took it there.
+    static WAS_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CLOSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { movies: 0, shows: 0, collections: 0 }) };
     /// The last message, until it's been on screen long enough to give way to the summary.
@@ -73,7 +75,7 @@ pub fn status(text: &str) {
             if let Some(u) = u.borrow().as_ref() {
                 // Now Playing keeps the video clear; sync progress stays in the sidebar foot.
                 let sidebar_hidden = page() != "playing"
-                    && (u.nav.has_css_class("compact") || !u.nav.is_visible() || u.window.is_fullscreen());
+                    && (u.nav.has_css_class("compact") || !u.nav.is_visible());
                 if sidebar_hidden {
                     nyx_ui::toast::show(&u.overlay, text);
                 }
@@ -419,7 +421,6 @@ fn show_up_next_card(next: nyx_media_model::MediaItem, preview: bool) {
     card.set_halign(gtk::Align::End);
     card.set_valign(gtk::Align::End);
     card.set_margin_end(24);
-    card.set_margin_bottom(96);
     let text = widgets::vbox(2);
     let name = match (next.season_number, next.episode_number) {
         (Some(s), Some(e)) => format!("S{s} · E{e} · {}", next.title),
@@ -437,6 +438,7 @@ fn show_up_next_card(next: nyx_media_model::MediaItem, preview: bool) {
     let left = std::cell::Cell::new(UP_NEXT_SECS);
     let item = next.clone();
     let timer = glib::timeout_add_seconds_local(1, move || {
+        place_up_next();
         if preview {
             let remaining = UI
                 .with(|u| {
@@ -471,11 +473,30 @@ fn show_up_next_card(next: nyx_media_model::MediaItem, preview: bool) {
         cancel_up_next();
         crate::library::play_queued(&item);
     });
-    stop.connect_clicked(|_| {
+    stop.connect_clicked(move |_| {
         UP_NEXT_DISMISSED.with(|v| v.set(true));
         cancel_up_next();
+        // The episode is already over, so there's nothing left to watch.
+        if !preview {
+            playback_finished();
+        }
     });
     UP_NEXT.with(|u| *u.borrow_mut() = Some((card, timer)));
+    place_up_next();
+}
+
+/// Keep the card above the player's controls, or above the mini-player.
+fn place_up_next() {
+    let bottom = if page() == "playing" { 96 } else { crate::mini_player::height().max(20) };
+    UP_NEXT.with(|u| {
+        if let Some((card, _)) = u.borrow().as_ref() {
+            card.set_margin_bottom(bottom);
+        }
+    });
+}
+/// How much room the card takes in the player's corner; 0 when it isn't showing.
+pub fn up_next_height() -> i32 {
+    UP_NEXT.with(|u| u.borrow().as_ref().map_or(0, |(card, _)| card.height()))
 }
 
 /// Take the "Up next" card away without playing.
@@ -567,7 +588,7 @@ pub fn build(app: &gtk::Application) {
     stack.set_transition_type(gtk::StackTransitionType::Crossfade);
     stack.set_transition_duration(if prefs::get().reduce_motion { 0 } else { 160 });
     crate::library::build(&stack);
-    let player = Playback::attach(&window, Rc::new(status));
+    let player = Playback::attach(&window, Rc::new(playback_failed));
     let playing = crate::now_playing::build(&player);
     stack.add_named(&playing, Some("playing"));
     let search = gtk::SearchEntry::new();
@@ -697,13 +718,17 @@ pub fn build(app: &gtk::Application) {
     keys.connect_key_pressed(|_, key, _, mods| {
         let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
         let any_mod = mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
+        if page() == "playing"
+            && let Some(handled) = player_key(key, mods)
+        {
+            return handled;
+        }
         if key == gdk::Key::space && !any_mod {
-            // Now Playing: Space always play/pauses unless a text field has focus.
-            // Elsewhere, leave Space to buttons/menus/scales so they stay usable.
+            // Off the player page, leave Space to buttons/menus/scales so they stay usable.
             if typing() {
                 return glib::Propagation::Proceed;
             }
-            if page() != "playing" {
+            {
                 let interactive_focus = UI.with(|u| {
                     u.borrow().as_ref().and_then(|u| gtk::prelude::GtkWindowExt::focus(&u.window)).is_some_and(|w| {
                         w.is::<gtk::Editable>()
@@ -740,20 +765,12 @@ pub fn build(app: &gtk::Application) {
                     toggle_fullscreen();
                     return glib::Propagation::Stop;
                 }
-                Some('m') => {
+                Some('m') if has_video() => {
                     UI.with(|u| {
                         if let Some(u) = u.borrow().as_ref() {
                             u.player.borrow().toggle_mute();
                         }
                     });
-                    return glib::Propagation::Stop;
-                }
-                Some('s') if page() == "playing" => {
-                    crate::now_playing::trigger_skip();
-                    return glib::Propagation::Stop;
-                }
-                Some('i') if page() == "playing" => {
-                    crate::now_playing::toggle_stats();
                     return glib::Propagation::Stop;
                 }
                 _ => {}
@@ -779,39 +796,17 @@ pub fn build(app: &gtk::Application) {
             gdk::Key::F1 => show_shortcuts(),
             gdk::Key::Left if mods.contains(gdk::ModifierType::ALT_MASK) => back(),
             gdk::Key::Right if mods.contains(gdk::ModifierType::ALT_MASK) => forward(),
+            // An open menu closes itself; Esc goes no further.
+            gdk::Key::Escape if in_menu() => return glib::Propagation::Proceed,
             gdk::Key::Escape if settings_card::is_open() => settings_card::escape(),
             gdk::Key::Escape if self::window().is_some_and(|w| w.is_fullscreen()) => leave_fullscreen(),
             gdk::Key::Escape if search_focused() => {
                 hide_search();
                 drop_search_focus();
             }
-            gdk::Key::Escape if UI.with(|u| u.borrow().as_ref().is_some_and(|u| !u.search.text().is_empty())) => hide_search(),
+            // From a title, Esc goes back to the search it was found in.
+            gdk::Key::Escape if page() != "details" && UI.with(|u| u.borrow().as_ref().is_some_and(|u| !u.search.text().is_empty())) => hide_search(),
             gdk::Key::Escape => back(),
-            gdk::Key::Left | gdk::Key::Right if !ctrl => {
-                let handled = UI.with(|u| {
-                    if let Some(u) = u.borrow().as_ref() {
-                        let focus = gtk::prelude::GtkWindowExt::focus(&u.window);
-                        if focus.is_some_and(|w| {
-                            w.is::<gtk::Text>() || w.is::<gtk::TextView>() || w.ancestor(gtk::Entry::static_type()).is_some()
-                        }) {
-                            return false;
-                        }
-                        if settings_card::is_open() {
-                            return false;
-                        }
-                        if u.stack.visible_child_name().as_deref() == Some("playing") {
-                            let p = u.player.borrow();
-                            match key {
-                                gdk::Key::Left => p.seek_by(-(prefs::get().seek_seconds as f64)),
-                                _ => p.seek_by(prefs::get().seek_seconds as f64),
-                            }
-                            return true;
-                        }
-                    }
-                    false
-                });
-                return if handled { glib::Propagation::Stop } else { glib::Propagation::Proceed };
-            }
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
@@ -838,18 +833,11 @@ pub fn build(app: &gtk::Application) {
     window.add_controller(outside);
     crate::navigation::install(&window);
     window.connect_fullscreened_notify(|w| {
-        UI.with(|u| {
-            if let Some(u) = u.borrow().as_ref() {
-                let full = w.is_fullscreen();
-                if full {
-                    w.add_css_class("fullscreen");
-                } else {
-                    w.remove_css_class("fullscreen");
-                }
-                u.nav.set_visible(!full && u.stack.visible_child_name().as_deref() != Some("playing"));
-                u.header.set_visible(!full);
-            }
-        });
+        if w.is_fullscreen() {
+            w.add_css_class("fullscreen");
+        } else {
+            w.remove_css_class("fullscreen");
+        }
     });
     let p = player.clone();
     window.connect_close_request(move |_| {
@@ -971,9 +959,11 @@ fn show_page(id: &str) {
         if let Some(u) = u.borrow().as_ref() {
             let id = if u.stack.child_by_name(id).is_some() { id } else { "home" };
             u.stack.set_visible_child_name(id);
-            u.nav.set_visible(id != "playing" && !u.window.is_fullscreen());
+            // The player has the whole window, full screen or not.
+            u.nav.set_visible(id != "playing");
+            u.header.set_visible(id != "playing");
             u.collapse.set_visible(id != "playing");
-            u.back.set_visible(matches!(id, "playing" | "details"));
+            u.back.set_visible(id == "details");
             if id == "playing"
                 && let Some(stage) = u.stack.visible_child()
             {
@@ -991,6 +981,7 @@ fn show_page(id: &str) {
         }
     });
     highlight();
+    place_up_next();
     crate::library::show(id);
 }
 pub fn page() -> String {
@@ -999,14 +990,16 @@ pub fn page() -> String {
     })
 }
 pub fn navigate(id: &str) {
-    if !matches!(id, "search" | "details")
+    // A search waits behind the player, as it does behind a title's details.
+    if !matches!(id, "search" | "details" | "playing")
         && (page() == "search" || UI.with(|u| u.borrow().as_ref().is_some_and(|u| !u.search.text().is_empty())))
     {
         hide_search();
     }
     NAV_FORWARD.with(|h| h.borrow_mut().clear());
     let previous = page();
-    if previous != id {
+    // The player isn't a place to go back to; the mini-player is the way in again.
+    if previous != id && previous != "playing" {
         NAV_HISTORY.with(|h| {
             let mut h = h.borrow_mut();
             if h.last() != Some(&previous) {
@@ -1020,13 +1013,26 @@ pub fn navigate(id: &str) {
     navigate_inner(id);
 }
 fn navigate_inner(id: &str) {
-    if id != "playing" {
-        leave_fullscreen();
+    let watching = page() == "playing";
+    if id == "playing" {
+        if let Some(w) = window() {
+            if !watching {
+                WAS_FULL.with(|f| f.set(w.is_fullscreen()));
+            }
+            w.fullscreen();
+        }
+    } else {
+        if watching && !WAS_FULL.with(|f| f.get()) {
+            leave_fullscreen();
+        }
         crate::library::refresh_watch();
     }
     show_page(id);
     if id == "playlists" {
         crate::playlists::show();
+    }
+    if id == "playing" {
+        return;
     }
     prefs::update(|p| {
         p.last_section = id.into();
@@ -1038,6 +1044,10 @@ fn navigate_inner(id: &str) {
 pub fn back() {
     if settings_card::is_open() {
         settings_card::escape();
+        return;
+    }
+    if page() == "playing" {
+        leave_player();
         return;
     }
     if page() == "search" {
@@ -1070,7 +1080,10 @@ pub fn back_from_details() {
             None
         })
         .unwrap_or_else(|| "home".into());
-    if current != "details" {
+    let searching = UI.with(|u| u.borrow().as_ref().is_some_and(|u| !u.search.text().is_empty()));
+    let previous =
+        if previous == "search" && !searching { SEARCH_ORIGIN.with(|origin| origin.borrow().clone()) } else { previous };
+    if !matches!(current.as_str(), "details" | "playing") {
         NAV_FORWARD.with(|h| h.borrow_mut().push((current, None)));
     }
     navigate_inner(&previous);
@@ -1152,33 +1165,33 @@ pub fn update_motion() {
     });
 }
 pub fn open_file() {
-    crate::playlists::clear_queue();
-    crate::library::clear_fallback();
     let Some(window) = window() else { return };
     let dialog = gtk::FileDialog::builder().title("Open video").build();
     dialog.open(Some(&window), None::<&gtk::gio::Cancellable>, |result| {
         if let Ok(file) = result {
-            let result = UI.with(|u| u.borrow().as_ref().map(|u| u.player.borrow_mut().open(file.uri().as_str())));
-            match result {
-                Some(Ok(())) => {
-                    status("Local playback");
-                    navigate("playing");
-                }
-                Some(Err(error)) => status(&error),
-                None => {}
-            }
+            open_uri(file.uri().as_str());
         }
     });
 }
 pub const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["Ctrl", "O"], "Open video"),
     (&["Space"], "Play or pause"),
-    (&["F"], "Fullscreen"),
-    (&["M"], "Mute or unmute"),
+    (&["F"], "Watch full screen, or go back to browsing"),
+    (&["Esc"], "Close a menu, then go back to browsing"),
     (&["←", "→"], "Seek by chosen jump interval"),
+    (&["↑", "↓"], "Volume"),
+    (&["M"], "Mute or unmute"),
+    (&["Ctrl", "←"], "Previous video or episode"),
+    (&["Ctrl", "→"], "Next video or episode"),
+    (&["Page Up", "Page Down"], "Previous or next chapter"),
+    (&["[", "]"], "Slower or faster"),
+    (&["A"], "Next audio track"),
+    (&["S"], "Next subtitles, or off"),
+    (&["Enter"], "Skip the intro or credits"),
+    (&["I"], "Playback information"),
     (&["Ctrl", "F"], "Search library"),
-    (&["Alt", "←"], "Back · or swipe right with two fingers"),
-    (&["Alt", "→"], "Forward · or swipe left with two fingers"),
+    (&["Alt", "←"], "Back"),
+    (&["Alt", "→"], "Forward"),
     (&["Esc"], "Clear or leave search, or close settings"),
     (&["Ctrl", "B"], "Collapse sidebar"),
     (&["Ctrl", ","], "Settings"),
@@ -1210,6 +1223,116 @@ fn show_shortcuts() {
     dialog.present();
 }
 
+/// Keys on the player page; None leaves the key to the window's own shortcuts.
+fn player_key(key: gdk::Key, mods: gdk::ModifierType) -> Option<glib::Propagation> {
+    use crate::now_playing as stage;
+    let stop = Some(glib::Propagation::Stop);
+    let proceed = Some(glib::Propagation::Proceed);
+    let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+    let plain = !mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
+    if key == gdk::Key::F1 || typing() {
+        return None;
+    }
+    let letter = key.to_unicode().map(|c| c.to_ascii_lowercase()).filter(|_| plain);
+    if stage::covered() && !settings_card::is_open() {
+        // Preparing or failed: only the way out, and the buttons on screen.
+        if key == gdk::Key::Escape || letter == Some('f') {
+            leave_player();
+            return stop;
+        }
+        return if plain { proceed } else { None };
+    }
+    let player = player()?;
+    if letter == Some(' ') {
+        if !player.borrow().has_video() {
+            return proceed;
+        }
+        player.borrow().toggle();
+        return stop;
+    }
+    if settings_card::is_open() {
+        return None;
+    }
+    if key == gdk::Key::Escape {
+        if !stage::close_layer() {
+            leave_player();
+        }
+        return stop;
+    }
+    if ctrl {
+        let delta = match key {
+            gdk::Key::Left => -1,
+            gdk::Key::Right => 1,
+            _ => return None,
+        };
+        if crate::playlists::can_step(delta) {
+            crate::playlists::advance(delta);
+        } else {
+            stage::flash(if delta > 0 { "Nothing next" } else { "Nothing before this" });
+        }
+        return stop;
+    }
+    if !plain {
+        return None;
+    }
+    match letter {
+        Some('f') => {
+            toggle_fullscreen();
+            return stop;
+        }
+        Some('i') => {
+            stage::toggle_stats();
+            return stop;
+        }
+        Some('m') => {
+            player.borrow().toggle_mute();
+            stage::flash(if prefs::get().muted { "Muted" } else { "Sound on" });
+            return stop;
+        }
+        Some('a') => {
+            stage::cycle_track(&player, "audio");
+            return stop;
+        }
+        Some('s') => {
+            stage::cycle_track(&player, "sub");
+            return stop;
+        }
+        Some('[' | ']') => {
+            let speed = player.borrow_mut().step_speed(letter == Some(']'));
+            stage::flash(&format!("{speed}×"));
+            return stop;
+        }
+        _ => {}
+    }
+    // Menus and the queue use the arrows and Enter themselves.
+    if in_menu() || stage::drawer_focused() {
+        return None;
+    }
+    match key {
+        gdk::Key::Return | gdk::Key::KP_Enter if stage::trigger_skip() => {}
+        gdk::Key::Left | gdk::Key::Right => {
+            let jump = prefs::get().seek_seconds as f64;
+            stage::seek_by(&player, if key == gdk::Key::Left { -jump } else { jump });
+        }
+        gdk::Key::Up | gdk::Key::Down => {
+            let v = (prefs::get().volume + if key == gdk::Key::Up { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
+            player.borrow().set_volume(v);
+            stage::flash(&format!("Volume {:.0}%", v * 100.0));
+        }
+        gdk::Key::Page_Up | gdk::Key::Page_Down => {
+            let name = player.borrow().step_chapter(key == gdk::Key::Page_Down);
+            stage::flash(&name.unwrap_or_else(|| "No chapters".into()));
+        }
+        _ => return None,
+    }
+    stop
+}
+/// Whether the keyboard is in an open menu.
+fn in_menu() -> bool {
+    window()
+        .and_then(|w| gtk::prelude::GtkWindowExt::focus(&w))
+        .is_some_and(|w| w.ancestor(gtk::Popover::static_type()).is_some())
+}
 fn search_focused() -> bool {
     UI.with(|u| {
         u.borrow()
@@ -1266,8 +1389,7 @@ pub fn control(action: &str, seconds: f64) -> Result<(), String> {
         "back" => player.borrow().seek_by(-seconds),
         "stop" => {
             player.borrow_mut().close();
-            leave_fullscreen();
-            back();
+            leave_player();
         }
         _ => return Err(format!("unknown action {action}")),
     }
@@ -1281,8 +1403,9 @@ pub fn open_uri(uri: &str) {
     let result = UI.with(|u| u.borrow().as_ref().map(|u| u.player.borrow_mut().open(uri)));
     match result {
         Some(Ok(())) => {
+            crate::library::forget_retry();
             status("Local playback");
-            navigate("playing");
+            enter_player();
         }
         Some(Err(error)) => status(&error),
         None => {}
@@ -1293,13 +1416,48 @@ fn has_video() -> bool {
     UI.with(|u| u.borrow().as_ref().is_some_and(|u| u.player.borrow().has_video()))
 }
 
+/// Watch full screen: the player page always fills the screen.
+pub fn enter_player() {
+    navigate("playing");
+}
+/// Back to the page you came from. A video that's playing carries on in the
+/// mini-player; one that's still being prepared is cancelled.
+pub fn leave_player() {
+    if page() != "playing" {
+        return;
+    }
+    if player().is_some_and(|p| p.borrow_mut().cancel_request()) {
+        crate::playlists::clear_queue();
+        crate::library::clear_fallback();
+    }
+    crate::now_playing::set_stage(crate::now_playing::Stage::Playing);
+    back_from_details();
+}
+/// F, a double-click and the player's full-screen button: between browsing and the
+/// player. If the compositor took the player out of full screen, they put it back.
 pub fn toggle_fullscreen() {
-    let Some(w) = window() else { return };
-    if w.is_fullscreen() {
-        leave_fullscreen();
+    let full = window().is_some_and(|w| w.is_fullscreen());
+    if page() == "playing" && full {
+        leave_player();
     } else {
-        navigate("playing");
-        w.fullscreen();
+        enter_player();
+    }
+}
+/// The video ended with nothing to follow it.
+pub fn playback_finished() {
+    if let Some(player) = player() {
+        player.borrow_mut().close();
+    }
+    leave_player();
+}
+/// Say why a video can't play: on the player itself, or as a message while browsing.
+pub fn playback_failed(message: &str) {
+    use crate::now_playing::{Stage, set_stage};
+    if page() == "playing" {
+        set_stage(Stage::Failed(message.to_owned()));
+    } else {
+        set_stage(Stage::Playing);
+        status(message);
     }
 }
 pub fn leave_fullscreen() {
@@ -1335,20 +1493,24 @@ pub fn play_remote(
                 "{label} · {}",
                 if mode == nyx_media_model::PlaybackMode::Transcode { "Transcoding" } else { "Direct Play" }
             ));
-            navigate("playing");
         }
-        Err(e) => status(&e),
+        Err(e) => playback_failed(&e),
     }
 }
 
-pub fn begin_playback_request(server: nyx_media_model::ServerId) -> Option<u64> {
+/// Start preparing `title`; what was playing pauses until it's ready.
+pub fn begin_playback_request(server: nyx_media_model::ServerId, title: &str) -> Option<u64> {
     if crate::reconcile::busy() {
-        status("Wait for the watch-state update to finish before starting playback.");
+        playback_failed("Wait for the watch-state update to finish before starting playback.");
         return None;
     }
     let player = UI.with(|u| u.borrow().as_ref().map(|u| u.player.clone()))?;
-    let request = player.borrow_mut().begin_request(server);
-    Some(request)
+    crate::now_playing::set_stage(crate::now_playing::Stage::Loading(title.to_owned()));
+    let mut player = player.borrow_mut();
+    if player.loaded && !player.paused {
+        player.set_string("pause", "yes");
+    }
+    Some(player.begin_request(server))
 }
 
 pub fn stop_server(server: &nyx_media_model::ServerId) {

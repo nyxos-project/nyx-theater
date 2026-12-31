@@ -764,6 +764,7 @@ pub fn start(entries: Vec<Entry>, position: usize) {
         q.index = None;
         q.generation += 1;
     });
+    window::enter_player();
     play_at(position, 1);
 }
 fn next_index(index: Option<usize>, delta: isize, len: usize) -> Option<usize> {
@@ -848,10 +849,11 @@ fn play_at(mut index: usize, delta: isize) {
         None
     });
     let Some((media, client, generation)) = candidate else {
-        window::status("No more available videos in this playlist.");
+        crate::library::forget_retry();
+        window::playback_failed("None of the remaining videos are available. Check that their server is online.");
         return;
     };
-    let Some(request) = window::begin_playback_request(media.id.server.clone()) else { return };
+    let Some(request) = window::begin_playback_request(media.id.server.clone(), &media.title) else { return };
     window::status(if skipped {
         "Skipping unavailable entries · opening playlist video…"
     } else {
@@ -870,7 +872,12 @@ fn play_at(mut index: usize, delta: isize) {
                 Ok(item) if matches!(item.kind, MediaKind::Movie | MediaKind::Episode) && crate::library::play_queued(&item) => {}
                 _ => {
                     window::status("Playlist video unavailable · trying the next entry…");
-                    advance(delta);
+                    if can_step(delta) {
+                        advance(delta);
+                    } else {
+                        crate::library::forget_retry();
+                        window::playback_failed("This video isn't available, and nothing after it is either.");
+                    }
                 }
             }
         },

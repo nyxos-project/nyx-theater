@@ -47,11 +47,15 @@ pub struct Playback {
     pub paused: bool,
     pub buffering: bool,
     pub speed: f64,
+    /// The picture's shape, as mpv's `video-aspect-override`; "-1" is as made.
+    pub shape: String,
     dwidth: i32,
     dheight: i32,
     pub tracks: serde_json::Value,
     pub chapters: serde_json::Value,
     remote: Option<Remote>,
+    /// Whether what's open came from a server rather than a file.
+    served: bool,
     resume_at: Option<f64>,
     initial_paused: bool,
     stream_offset: f64,
@@ -110,6 +114,18 @@ impl Playback {
                 let Some((position, paused, mode)) = stream_mailbox.borrow_mut().take() else { continue };
                 Self::request_stream(&player, position, paused, mode);
             }
+        });
+        // A paused video sends no events, but its server ends a session it hasn't heard from.
+        let weak_reports = Rc::downgrade(&player);
+        glib::timeout_add_seconds_local(5, move || {
+            let Some(player) = weak_reports.upgrade() else { return glib::ControlFlow::Break };
+            if let Ok(mut p) = player.try_borrow_mut()
+                && p.loaded
+                && p.paused
+            {
+                p.report(false);
+            }
+            glib::ControlFlow::Continue
         });
         {
             let mut p = player.borrow_mut();
@@ -194,6 +210,7 @@ impl Playback {
         glib::spawn_future_local(async move {
             while rx.recv().await.is_ok() {
                 let Some(player) = weak.upgrade() else { break };
+                let mut opened = false;
                 let mut retry = None;
                 let mut failed = false;
                 let mut completed = false;
@@ -235,6 +252,7 @@ impl Playback {
                         Event::FileLoaded if p.pending.is_none() && p.pending_starts == 0 => {
                             p.loaded = true;
                             p.loaded_once = true;
+                            opened = true;
                             p.buffering = false;
                             if let Some(position) = p.resume_at.take() {
                                 p.seek(position);
@@ -317,21 +335,37 @@ impl Playback {
                     None
                 };
                 let failed_position = (p.position.max(0.0) * 1000.0) as u64;
+                let local = p.media().is_none() && !p.served;
                 drop(p);
+                if opened {
+                    crate::now_playing::set_stage(crate::now_playing::Stage::Playing);
+                    crate::library::playback_opened();
+                }
                 if let Some(item) = preview
                     && let Some(next) = crate::library::next_episode(&item)
                 {
                     crate::window::preview_up_next(next);
                 }
                 if completed {
-                    if crate::playlists::has_queue() {
-                        crate::playlists::advance(1);
-                    } else if let Some(item) = finished_item {
-                        crate::library::up_next(&item);
+                    let more = if crate::playlists::has_queue() {
+                        let more = crate::playlists::can_step(1);
+                        if more {
+                            crate::playlists::advance(1);
+                        }
+                        more
+                    } else {
+                        finished_item.is_some_and(|item| crate::library::up_next(&item))
+                    };
+                    if !more {
+                        crate::window::playback_finished();
                     }
                 }
                 if failed && !crate::library::try_next_source(failed_position) {
-                    failure("Playback failed. Check the server connection and selected playback mode.");
+                    failure(if local {
+                        "The file is missing, damaged or in a format Theater can't read."
+                    } else {
+                        "Playback failed. Check the server connection and selected playback mode."
+                    });
                 }
                 if let Some((position, paused, mode)) = retry {
                     Self::request_stream(&player, position, paused, mode);
@@ -367,7 +401,7 @@ impl Playback {
             crate::inhibit::set_playing(false);
         } else {
             let at = self.position;
-            if self.early_end_at.is_some_and(|e| (e - at).abs() < 5.0) {
+            if ended_there_before(self.early_end_at, at) {
                 self.early_end_at = None;
                 self.finish_remote(false);
                 *failed = true;
@@ -385,6 +419,14 @@ impl Playback {
         self.pending = None;
         self.generation
     }
+    /// Give up on a title that's still being prepared; what's already playing stays.
+    pub fn cancel_request(&mut self) -> bool {
+        let waiting = self.requested_server.take().is_some();
+        if waiting {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        waiting
+    }
     pub fn accepts_request(&self, generation: u64) -> bool {
         self.generation == generation
     }
@@ -401,10 +443,10 @@ impl Playback {
         self.pending_seek.set(None);
         self.resume_at = None;
         self.initial_paused = paused;
+        self.served = false;
         self.stream_offset = 0.0;
         self.part_end = None;
         self.burned_subtitle = None;
-        self.early_end_at = None;
         self.buffering = false;
         self.requested_server = None;
         self.subtitles.clear();
@@ -416,7 +458,12 @@ impl Playback {
         }
         self.subtitle_load = self.subtitle_load.wrapping_add(1);
         let mpv = self.mpv.as_ref().ok_or("Playback is unavailable")?;
-        let _ = mpv.set_str("video-aspect-override", "no");
+        if reset_user_choices {
+            self.shape = "-1".into();
+            // A new title gets its own early-end retry; a retry of this one doesn't.
+            self.early_end_at = None;
+        }
+        let _ = mpv.set_str("video-aspect-override", &self.shape);
         if reset_user_choices {
             let _ = mpv.set_f64("speed", 1.0);
             self.speed = 1.0;
@@ -451,7 +498,7 @@ impl Playback {
     fn open_remote_with_options(
         &mut self,
         source: PlaybackSource,
-        item: MediaItem,
+        mut item: MediaItem,
         client: crate::servers::Client,
         seek_to: Option<f64>,
         version_id: String,
@@ -472,6 +519,11 @@ impl Playback {
         if let Err(error) = opened {
             client.discard_session(source.session_id, source.mode);
             return Err(error.into());
+        }
+        self.served = true;
+        // The library's copy of a title carries no intro or credits times.
+        if !source.markers.is_empty() {
+            item.metadata.markers = source.markers;
         }
         self.title = item.title.clone();
         self.duration = source.duration_ms.or(item.duration_ms).unwrap_or_default() as f64 / 1000.0;
@@ -573,7 +625,7 @@ impl Playback {
                     )),
                     Err(error) => {
                         if !crate::library::try_next_source((position.max(0.0) * 1000.0) as u64) {
-                            crate::window::status(&error)
+                            crate::window::playback_failed(&error)
                         }
                     }
                 }
@@ -619,6 +671,33 @@ impl Playback {
             .filter(|track| !self.subtitle_tracks.contains_key(&track.id))
             .map(|track| (track.id, track.title.clone(), track.language.clone(), self.burned_subtitle == Some(track.id)))
             .collect()
+    }
+    /// Subtitle files not loaded yet that don't need the video converted.
+    pub fn sidecar_subtitles(&self) -> Vec<(i64, String)> {
+        self.subtitles
+            .iter()
+            .filter(|track| !track.burn_in && !self.subtitle_tracks.contains_key(&track.id))
+            .map(|track| (track.id, if track.title.is_empty() { track.language.clone() } else { track.title.clone() }))
+            .collect()
+    }
+    pub fn set_shape(&mut self, ratio: &str) {
+        self.shape = ratio.into();
+        self.set_string("video-aspect-override", ratio);
+    }
+    /// The next speed up or down; the one now in use.
+    pub fn step_speed(&mut self, faster: bool) -> f64 {
+        let speed = next_speed(self.speed, faster);
+        self.speed = speed;
+        self.set_speed(speed);
+        speed
+    }
+    /// Seek to the next chapter, or this one's start, or the one before; its name.
+    pub fn step_chapter(&self, forward: bool) -> Option<String> {
+        let list = self.chapters.as_array().filter(|c| !c.is_empty())?;
+        let starts: Vec<f64> = list.iter().map(|c| c["time"].as_f64().unwrap_or_default()).collect();
+        let index = next_chapter(&starts, self.position, forward)?;
+        self.seek(starts[index]);
+        Some(list[index]["title"].as_str().map(String::from).unwrap_or_else(|| format!("Chapter {}", index + 1)))
     }
     pub fn choose_track(&mut self, property: &str, id: &str) {
         if property == "aid" {
@@ -884,6 +963,10 @@ impl Playback {
     pub fn has_video(&self) -> bool {
         !self.title.is_empty() && (self.loaded || self.remote.is_some() || self.pending.is_some())
     }
+    /// Playing, or about to once it has loaded: what keeps the computer awake.
+    pub fn is_active(&self) -> bool {
+        self.has_video() && !self.paused
+    }
     pub fn close(&mut self) {
         crate::playlists::clear_queue();
         crate::window::reset_up_next();
@@ -941,6 +1024,31 @@ impl Drop for Playback {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Whether a stream already reopened after ending early has ended at the same place.
+fn ended_there_before(before: Option<f64>, at: f64) -> bool {
+    before.is_some_and(|e| (e - at).abs() < 5.0)
+}
+const SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+fn next_speed(now: f64, faster: bool) -> f64 {
+    let now = if now > 0.0 { now } else { 1.0 };
+    if faster {
+        SPEEDS.into_iter().find(|s| *s > now + 0.001).unwrap_or(3.0)
+    } else {
+        SPEEDS.into_iter().rev().find(|s| *s < now - 0.001).unwrap_or(0.25)
+    }
+}
+/// The chapter to jump to from `at`; None past the last one.
+fn next_chapter(starts: &[f64], at: f64, forward: bool) -> Option<usize> {
+    let current = starts.iter().rposition(|s| *s <= at + 0.5);
+    let target = match (forward, current) {
+        (true, Some(i)) => i + 1,
+        (_, None) => 0,
+        (false, Some(i)) if at - starts[i] > 3.0 => i,
+        (false, Some(i)) => i.saturating_sub(1),
+    };
+    (target < starts.len()).then_some(target)
 }
 
 #[derive(Clone)]
@@ -1064,6 +1172,25 @@ impl Remote {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    #[test]
+    fn a_stream_that_keeps_ending_early_is_reopened_once() {
+        assert!(!ended_there_before(None, 100.0));
+        assert!(ended_there_before(Some(98.0), 100.0));
+        assert!(!ended_there_before(Some(98.0), 900.0));
+    }
+    #[test]
+    fn speeds_and_chapters_step_and_stop_at_the_ends() {
+        assert_eq!(next_speed(1.0, true), 1.25);
+        assert_eq!(next_speed(1.0, false), 0.75);
+        assert_eq!(next_speed(3.0, true), 3.0);
+        assert_eq!(next_speed(0.0, true), 1.25);
+        let starts = [0.0, 60.0, 120.0];
+        assert_eq!(next_chapter(&starts, 61.0, true), Some(2));
+        assert_eq!(next_chapter(&starts, 61.0, false), Some(0));
+        assert_eq!(next_chapter(&starts, 70.0, false), Some(1));
+        assert_eq!(next_chapter(&starts, 130.0, true), None);
+        assert_eq!(next_chapter(&[], 5.0, true), None);
+    }
     #[test]
     fn final_reporting_hold_expires_without_a_server_reply() {
         let context = glib::MainContext::default();

@@ -154,9 +154,8 @@ fn fire(player: &Rc<RefCell<Playback>>) {
     // Only sleep when you were watching here; a video left in a background window just stops.
     let suspend = window::window().is_some_and(|w| w.is_fullscreen() && w.is_active());
     player.borrow_mut().close();
-    window::leave_fullscreen();
+    window::leave_player();
     if !suspend {
-        window::navigate("home");
         window::status("Sleep timer stopped playback");
         return;
     }

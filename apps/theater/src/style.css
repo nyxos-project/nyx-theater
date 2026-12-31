@@ -373,7 +373,7 @@ window.theater-window .app-header button.header-action:hover { background: @row_
   font-weight: 500;
   letter-spacing: 0.03em;
   background: alpha(@theme_bg, 0.82);
-  color: @theme_fg;
+  color: @theme_text;
   border: 1px solid @sheet_line;
 }
 .theater-window .seerr-badge.available { background: alpha(#2da44e, 0.88); color: #ffffff; border-color: transparent; }
@@ -424,6 +424,12 @@ window.theater-window .app-header button.header-action:hover { background: @row_
   background: transparent;
   border: none;
   box-shadow: none;
+}
+
+/* Over the video while a title opens, or when it can't play. */
+.theater-window .theater-player-cover {
+  background: @theme_video;
+  color: @theme_on_video;
 }
 
 .player-stage:focus-visible {

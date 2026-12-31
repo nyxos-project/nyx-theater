@@ -81,7 +81,12 @@ impl Default for Snapshot {
 impl Snapshot {
     /// Where playback is now, counting from when the snapshot was taken.
     fn position(&self) -> i64 {
-        if self.status == "Playing" { self.position_us + self.at.elapsed().as_micros() as i64 } else { self.position_us }
+        self.position_after(self.at.elapsed())
+    }
+
+    fn position_after(&self, elapsed: Duration) -> i64 {
+        let rate = if self.rate > 0.0 { self.rate } else { 1.0 };
+        if self.status == "Playing" { self.position_us + (elapsed.as_micros() as f64 * rate) as i64 } else { self.position_us }
     }
 
     fn has_track(&self) -> bool {
@@ -596,6 +601,15 @@ mod tests {
         assert!(changed.is_empty() && !jumped);
         let (_, jumped) = changes(&prev, &playing("A", 95.0));
         assert!(jumped);
+    }
+
+    #[test]
+    fn position_runs_on_at_the_playing_speed() {
+        let mut now = playing("A", 10.0);
+        now.rate = 3.0;
+        assert_eq!(now.position_after(Duration::from_secs(2)), 16_000_000);
+        now.status = "Paused";
+        assert_eq!(now.position_after(Duration::from_secs(2)), 10_000_000);
     }
 
     #[test]
