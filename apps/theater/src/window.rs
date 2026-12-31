@@ -71,8 +71,9 @@ pub fn status(text: &str) {
     if !text.trim().is_empty() {
         UI.with(|u| {
             if let Some(u) = u.borrow().as_ref() {
-                let sidebar_hidden =
-                    u.nav.has_css_class("compact") || !u.nav.is_visible() || u.window.is_fullscreen() || page() == "playing";
+                // Now Playing keeps the video clear; sync progress stays in the sidebar foot.
+                let sidebar_hidden = page() != "playing"
+                    && (u.nav.has_css_class("compact") || !u.nav.is_visible() || u.window.is_fullscreen());
                 if sidebar_hidden {
                     nyx_ui::toast::show(&u.overlay, text);
                 }
@@ -697,22 +698,29 @@ pub fn build(app: &gtk::Application) {
         let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
         let any_mod = mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
         if key == gdk::Key::space && !any_mod {
-            let interactive_focus = UI.with(|u| {
-                u.borrow().as_ref().and_then(|u| gtk::prelude::GtkWindowExt::focus(&u.window)).is_some_and(|w| {
-                    w.is::<gtk::Editable>()
-                        || w.is::<gtk::Text>()
-                        || w.is::<gtk::TextView>()
-                        || w.is::<gtk::Button>()
-                        || w.is::<gtk::Switch>()
-                        || w.is::<gtk::MenuButton>()
-                        || w.is::<gtk::ToggleButton>()
-                        || w.is::<gtk::DropDown>()
-                        || w.is::<gtk::Scale>()
-                        || w.ancestor(gtk::Entry::static_type()).is_some()
-                })
-            });
-            if interactive_focus || typing() {
+            // Now Playing: Space always play/pauses unless a text field has focus.
+            // Elsewhere, leave Space to buttons/menus/scales so they stay usable.
+            if typing() {
                 return glib::Propagation::Proceed;
+            }
+            if page() != "playing" {
+                let interactive_focus = UI.with(|u| {
+                    u.borrow().as_ref().and_then(|u| gtk::prelude::GtkWindowExt::focus(&u.window)).is_some_and(|w| {
+                        w.is::<gtk::Editable>()
+                            || w.is::<gtk::Text>()
+                            || w.is::<gtk::TextView>()
+                            || w.is::<gtk::Button>()
+                            || w.is::<gtk::Switch>()
+                            || w.is::<gtk::MenuButton>()
+                            || w.is::<gtk::ToggleButton>()
+                            || w.is::<gtk::DropDown>()
+                            || w.is::<gtk::Scale>()
+                            || w.ancestor(gtk::Entry::static_type()).is_some()
+                    })
+                });
+                if interactive_focus {
+                    return glib::Propagation::Proceed;
+                }
             }
             let handled = UI.with(|u| {
                 if let Some(u) = u.borrow().as_ref()
