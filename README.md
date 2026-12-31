@@ -51,11 +51,13 @@ This installs mpv, FFmpeg and libsecret if they're missing, builds with Cargo, a
 
 ## Playing
 
+- Videos open full screen. Esc, F or a double-click goes back to browsing, with the video
+  carrying on in a small player that opens full screen again when clicked.
 - Direct Play, or conversion to 1080p when a file can't play directly (Automatic tries
   Direct Play, then conversion, then other copies of the same edition).
 - Resume a few seconds before where you stopped; progress goes back to the server.
 - Audio and subtitle tracks (Jellyfin text subtitles, or burned-in bitmap subtitles),
-  speed, chapters and full screen. Videos start without subtitles unless Settings → Viewing
+  speed and chapters. Videos start without subtitles unless Settings → Viewing
   → Show subtitles automatically is on.
 - When an episode ends, the next one plays after a 10-second countdown that can be skipped
   or stopped (Settings → Theater window → Play the next episode).
@@ -80,12 +82,20 @@ nyx-theater [--section home|discover|movies|tv|collections|playlists|settings] [
 | --- | --- |
 | Ctrl+O | Open a video file |
 | Space | Play or pause |
+| F | Watch full screen, or go back to browsing |
 | ← → | Seek 5 seconds |
-| F | Full screen |
+| ↑ ↓ | Volume |
 | M | Mute |
+| Ctrl+← Ctrl+→ | Previous or next video or episode |
+| Page Up, Page Down | Previous or next chapter |
+| [ ] | Slower or faster |
+| A | Next audio track |
+| S | Next subtitles, or off |
+| Enter | Skip the intro or credits |
+| I | Playback information |
 | Ctrl+F | Search |
-| Alt+← (or a two-finger swipe right) | Back |
-| Esc | Clear search, close settings, leave full screen |
+| Alt+← | Back |
+| Esc | Leave the player for browsing, clear search, close settings |
 | Ctrl+B | Collapse the sidebar |
 | Ctrl+, | Settings |
 | Ctrl+Shift+P | Command palette |

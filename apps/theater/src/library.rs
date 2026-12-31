@@ -87,6 +87,7 @@ thread_local! {
     static TOOLBAR_REFRESH: RefCell<Vec<gtk::Widget>> = const { RefCell::new(Vec::new()) };
     static BULK_MODE: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
     static BULK_SELECTED: RefCell<HashMap<String, std::collections::HashSet<nyx_media_model::ItemId>>> = RefCell::new(HashMap::new());
+    static BULK_CARDS: RefCell<HashMap<String, Vec<glib::WeakRef<gtk::Widget>>>> = RefCell::new(HashMap::new());
     static BULK_UI: RefCell<HashMap<String, (gtk::Box, gtk::Label, gtk::ToggleButton)>> = RefCell::new(HashMap::new());
 }
 fn bulk_active_for(page: &str) -> bool {
@@ -102,23 +103,25 @@ fn refresh_bulk_ui(page: &str) {
         }
     });
 }
+/// Turning the Select button off does the rest.
 fn exit_bulk_mode(page: &str) {
-    BULK_MODE.with(|m| m.borrow_mut().insert(page.to_owned(), false));
-    BULK_SELECTED.with(|s| s.borrow_mut().remove(page));
-    BULK_UI.with(|u| {
-        if let Some((bar, label, toggle)) = u.borrow().get(page) {
-            bar.set_visible(false);
-            label.set_text("0 selected");
-            toggle.set_active(false);
-        }
-    });
-    UI.with(|u| {
-        if let Some(u) = u.borrow().as_ref()
-            && let Some(gp) = u.grids.get(page)
-        {
-            let n = gp.store.n_items();
-            gp.store.items_changed(0, n, n);
-        }
+    let toggle = BULK_UI.with(|u| u.borrow().get(page).map(|(_, _, toggle)| toggle.clone()));
+    if let Some(toggle) = toggle {
+        toggle.set_active(false);
+    }
+}
+fn bulk_selected(page: &str, id: &nyx_media_model::ItemId) -> bool {
+    BULK_SELECTED.with(|s| s.borrow().get(page).is_some_and(|ids| ids.contains(id)))
+}
+/// Outline a chosen card, remembering it so turning Select off can clear it (the grid
+/// keeps the cards of unchanged titles, so they aren't drawn again).
+fn highlight(page: &str, card: &gtk::Widget) {
+    card.add_css_class("selected");
+    BULK_CARDS.with(|c| {
+        let mut cards = c.borrow_mut();
+        let cards = cards.entry(page.to_owned()).or_default();
+        cards.retain(|c| c.upgrade().is_some());
+        cards.push(card.downgrade());
     });
 }
 fn bulk_toggle_or_open(item: MediaItem, widget: &gtk::Widget) {
@@ -136,7 +139,7 @@ fn bulk_toggle_or_open(item: MediaItem, widget: &gtk::Widget) {
             }
         });
         if selected_now {
-            widget.add_css_class("selected");
+            highlight(&page, widget);
         } else {
             widget.remove_css_class("selected");
         }
@@ -261,7 +264,8 @@ fn card(item: &MediaItem, parent_count: bool, width: i32) -> (Artwork, PosterCar
 fn grid(key: &str) -> GridPage {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_bind(|_, obj| {
+    let poster_page = key.to_owned();
+    factory.connect_bind(move |_, obj| {
         let row = obj.downcast_ref::<gtk::ListItem>().expect("grid item");
         let Some(value) = row.item().and_downcast::<glib::BoxedAnyObject>() else { return };
         let item = value.borrow::<MediaItem>();
@@ -271,6 +275,9 @@ fn grid(key: &str) -> GridPage {
             item.duration_ms.filter(|n| *n > 0).map_or(0.0, |d| (item.watch.position_ms as f64 / d as f64).clamp(0.0, 1.0)),
         );
         artwork::load_poster(&art, &item, 420, 630);
+        if bulk_selected(&poster_page, &item.id) {
+            highlight(&poster_page, card.root.upcast_ref());
+        }
         row.set_child(Some(&card.root));
     });
     factory.connect_unbind(|_, obj| {
@@ -291,10 +298,16 @@ fn grid(key: &str) -> GridPage {
         .child(&view)
         .build();
     let list_factory = gtk::SignalListItemFactory::new();
-    list_factory.connect_bind(|_, obj| {
+    let list_page = key.to_owned();
+    list_factory.connect_bind(move |_, obj| {
         let row = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let Some(value) = row.item().and_downcast::<glib::BoxedAnyObject>() else { return };
-        row.set_child(Some(&list_card(&value.borrow::<MediaItem>())));
+        let item = value.borrow::<MediaItem>();
+        let card = list_card(&item);
+        if bulk_selected(&list_page, &item.id) {
+            highlight(&list_page, card.upcast_ref());
+        }
+        row.set_child(Some(&card));
     });
     list_factory.connect_unbind(|_, obj| {
         if let Some(row) = obj.downcast_ref::<gtk::ListItem>() {
@@ -609,6 +622,7 @@ fn set(store: &gio::ListStore, items: Vec<MediaItem>) {
     }
 }
 pub fn build(stack: &gtk::Stack) {
+    ROWS.with(|r| r.borrow_mut().clear());
     crate::rating_icons::install();
     let home = widgets::page("home");
     let home_overlay = gtk::Overlay::new();
@@ -696,6 +710,8 @@ pub fn build(stack: &gtk::Stack) {
                 BULK_MODE.with(|m| m.borrow_mut().insert(p_id.clone(), active));
                 if !active {
                     BULK_SELECTED.with(|s| s.borrow_mut().remove(&p_id));
+                    let cards = BULK_CARDS.with(|c| c.borrow_mut().remove(&p_id)).unwrap_or_default();
+                    cards.iter().filter_map(|c| c.upgrade()).for_each(|c| c.remove_css_class("selected"));
                 }
                 refresh_bulk_ui(&p_id);
             });
@@ -760,8 +776,8 @@ pub fn build(stack: &gtk::Stack) {
             let p_pl = id.to_string();
             pl.connect_clicked(move |_| {
                 let items = get_pl();
-                if let Some(first) = items.into_iter().next() {
-                    crate::playlists::add_dialog(first);
+                if !items.is_empty() {
+                    crate::playlists::add_dialog(items);
                 }
                 exit_bulk_mode(&p_pl);
             });
@@ -1793,7 +1809,6 @@ fn render_home(data: crate::catalog::Home) {
         }
     }
     let wl = crate::smart::watchlist_items();
-    clear(&parts[5]);
     if !wl.is_empty() {
         if let Some(shelf) = row(&parts[5], "My List", wl, Cards::Posters, None) {
             shelf.set_more("All saved", || window::navigate("watchlist"));
@@ -1833,7 +1848,9 @@ fn render_home(data: crate::catalog::Home) {
             .collect();
         if !recs.is_empty() {
             recs.truncate(16);
-            row(&parts[6], &format!("Because you watched {}", anchor.title), recs, Cards::Posters, None);
+            let heading = format!("Because you watched {}", anchor.title);
+            ROWS.with(|r| r.borrow_mut().retain(|key, _| !key.starts_with("Because you watched ") || *key == heading));
+            row(&parts[6], &heading, recs, Cards::Posters, None);
             parts[6].set_visible(true);
         } else {
             parts[6].set_visible(false);
@@ -1986,7 +2003,7 @@ fn hero(item: &MediaItem, count: usize, index: usize) -> gtk::Overlay {
     if !narrow && matches!(item.kind, MediaKind::Movie | MediaKind::Episode) {
         let add = widgets::labeled_button("list-add-symbolic", "Add to playlist");
         let current = item.clone();
-        add.connect_clicked(move |_| crate::playlists::add_dialog(current.clone()));
+        add.connect_clicked(move |_| crate::playlists::add_dialog(vec![current.clone()]));
         buttons.append(&add);
     }
     content.append(&buttons);
@@ -2153,6 +2170,11 @@ fn row(
             body.append(&shelf.root);
             HomeRow { shelf, cards: HashMap::new() }
         });
+        // The part may have been emptied, or be a new window's, since the last render.
+        if row.shelf.root.parent().as_ref() != Some(body.upcast_ref()) {
+            row.shelf.root.unparent();
+            body.append(&row.shelf.root);
+        }
         let mut previous: Option<gtk::Widget> = None;
         let mut cards = HashMap::new();
         for item in items {
@@ -2575,6 +2597,10 @@ fn pick_random_item(items: &[MediaItem]) -> Option<&MediaItem> {
         .unwrap_or(0);
     Some(&items[nanos % items.len()])
 }
+/// Season and episode order, with specials (season 0) after everything else.
+pub fn episode_order(e: &MediaItem) -> (bool, Option<u32>, Option<u32>) {
+    (e.season_number.unwrap_or(0) == 0, e.season_number, e.episode_number)
+}
 fn series_episodes_sync_or_bg(series: MediaItem, queue_unwatched: bool) -> Option<Vec<MediaItem>> {
     let cached_children = RENDERED.with(|r| {
         r.borrow()
@@ -2586,7 +2612,7 @@ fn series_episodes_sync_or_bg(series: MediaItem, queue_unwatched: bool) -> Optio
         && children.iter().any(|c| c.kind == MediaKind::Episode)
     {
         let mut eps: Vec<_> = children.into_iter().filter(|c| c.kind == MediaKind::Episode).collect();
-        eps.sort_by_key(|e| (e.season_number, e.episode_number));
+        eps.sort_by_key(episode_order);
         if queue_unwatched {
             let unwatched: Vec<_> = eps.into_iter().filter(|e| !e.watch.watched).collect();
             if unwatched.is_empty() {
@@ -2634,7 +2660,7 @@ fn series_episodes_sync_or_bg(series: MediaItem, queue_unwatched: bool) -> Optio
                     }
                 }
             }
-            eps.sort_by_key(|e| (e.season_number, e.episode_number));
+            eps.sort_by_key(episode_order);
             Ok::<_, ProviderError>(eps)
         },
         move |res| match res {
@@ -2841,7 +2867,7 @@ fn detail_actions(top: &crate::rich_details::Top, item: &MediaItem) {
             add.set_tooltip_text(Some("Add to a playlist"));
         }
         let selected = item.clone();
-        add.connect_clicked(move |_| crate::playlists::add_dialog(selected.clone()));
+        add.connect_clicked(move |_| crate::playlists::add_dialog(vec![selected.clone()]));
         actions.append(&add);
     }
     if item.kind == MediaKind::Episode
@@ -3115,6 +3141,24 @@ pub fn previous_episode(episode: &MediaItem) -> Option<MediaItem> {
     episode_neighbor(episode, -1)
 }
 
+/// Whether there's an episode to step to. The player asks several times a second, so the
+/// answer is kept until the library changes.
+pub fn has_neighbor(episode: &MediaItem, delta: isize) -> bool {
+    type Known = (u64, nyx_media_model::ItemId, [Option<bool>; 2]);
+    thread_local! { static KNOWN: RefCell<Option<Known>> = const { RefCell::new(None) }; }
+    if episode.kind != MediaKind::Episode {
+        return false;
+    }
+    let (revision, slot) = (crate::catalog::revision(), usize::from(delta > 0));
+    KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        if !known.as_ref().is_some_and(|(at, id, _)| *at == revision && *id == episode.id) {
+            *known = Some((revision, episode.id.clone(), [None; 2]));
+        }
+        let answers = &mut known.as_mut().expect("just set").2;
+        *answers[slot].get_or_insert_with(|| episode_neighbor(episode, delta).is_some())
+    })
+}
 fn episode_neighbor(episode: &MediaItem, delta: isize) -> Option<MediaItem> {
     if episode.kind != MediaKind::Episode || (delta != 1 && delta != -1) {
         return None;
@@ -3251,7 +3295,7 @@ fn show_item_menu(anchor: &gtk::Widget, x: f64, y: f64, item: MediaItem, show_de
         if matches!(item.kind, MediaKind::Movie | MediaKind::Episode) {
             let selected = item.clone();
             menu_action(&popover, &menu, "Add to playlist…", move || {
-                crate::playlists::add_dialog(selected.clone());
+                crate::playlists::add_dialog(vec![selected.clone()]);
             });
         }
         menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -3720,5 +3764,26 @@ pub fn begin_person() -> Option<(gtk::Box, u64)> {
 pub fn play_trailer(item: &MediaItem) {
     if !play_item(item, false) {
         window::status("This trailer is unavailable from the current server.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn specials_come_after_every_season() {
+        let episode = |season: u32, number: u32| {
+            serde_json::from_value::<MediaItem>(serde_json::json!({
+                "id": {"server": {"provider": "plex", "id": "s"}, "id": format!("{season}-{number}")},
+                "library_id": "1", "kind": "episode", "title": "", "summary": "",
+                "season_number": season, "episode_number": number,
+                "external_ids": {}, "versions": [], "watch": {"position_ms": 0, "watched": false},
+            }))
+            .unwrap()
+        };
+        let mut all = [episode(0, 1), episode(2, 1), episode(1, 2), episode(1, 1)];
+        all.sort_by_key(episode_order);
+        let order: Vec<_> = all.iter().map(|e| (e.season_number.unwrap(), e.episode_number.unwrap())).collect();
+        assert_eq!(order, [(1, 1), (1, 2), (2, 1), (0, 1)]);
     }
 }

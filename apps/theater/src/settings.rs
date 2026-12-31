@@ -253,6 +253,20 @@ fn dir_size_bytes(path: &std::path::Path) -> u64 {
     total
 }
 
+/// Add a cache folder's size to its row once it's been measured, off the main thread.
+fn show_size(row: &gtk::Box, folder: &'static str, description: &'static str) {
+    let label = row.first_child().and_then(|text| text.last_child()).and_downcast::<gtk::Label>();
+    let Some(label) = label.map(|l| l.downgrade()) else { return };
+    nyx_core::cmd::background(
+        move || dir_size_bytes(&nyx_core::paths::cache_dir().join(folder)),
+        move |bytes| {
+            if let Some(label) = label.upgrade() {
+                label.set_text(&format!("{description} ({}).", format_bytes(bytes)));
+            }
+        },
+    );
+}
+
 fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -574,11 +588,9 @@ fn build(page: &Page) {
         lib.add(&row);
     }
     lib.add(&sub_header("Storage & Cache"));
-    let art_dir = nyx_core::paths::cache_dir().join("artwork");
-    let art_size = format_bytes(dir_size_bytes(&art_dir));
     let (row, clear_art) = action_row(
         "Artwork cache",
-        &format!("Cached posters and backdrops on disk ({art_size})."),
+        "Cached posters and backdrops on disk.",
         "user-trash-symbolic",
         "Clear artwork cache",
         move || {
@@ -589,12 +601,11 @@ fn build(page: &Page) {
         },
     );
     let _ = clear_art;
+    show_size(&row, "artwork", "Cached posters and backdrops on disk");
     lib.add(&row);
-    let views_dir = nyx_core::paths::cache_dir().join("views");
-    let views_size = format_bytes(dir_size_bytes(&views_dir));
     let (row, _) = action_row(
         "View cache",
-        &format!("Cached prepared library snapshots ({views_size})."),
+        "Cached prepared library snapshots.",
         "user-trash-symbolic",
         "Clear view cache",
         move || {
@@ -604,6 +615,7 @@ fn build(page: &Page) {
             refresh_if_open();
         },
     );
+    show_size(&row, "views", "Cached prepared library snapshots");
     lib.add(&row);
 
     metadata_settings(page);

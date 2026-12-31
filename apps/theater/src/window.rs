@@ -289,7 +289,6 @@ pub fn set_playlists(lists: Vec<PlaylistRow>) {
     while let Some(child) = rows.first_child() {
         rows.remove(&child);
     }
-    SERVER_DOTS.with(|d| d.borrow_mut().clear());
     if lists.is_empty() {
         let (button, _) = nav_row("theater-playlist-symbolic", "All playlists", None);
         button.set_widget_name("playlists");

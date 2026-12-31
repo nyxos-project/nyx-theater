@@ -656,6 +656,11 @@ window.theater-window .settings-dialog .settings-option button.icon-button:hover
   background: alpha(@theme_bg, 0.94);
   border-left: 1px solid @sheet_line;
 }
+.theater-window .poster-card.selected > .art,
+.theater-window .theater-list-card.selected {
+  outline: 2px solid @theme_accent;
+  outline-offset: 2px;
+}
 .theater-window .theater-bulk-bar {
   padding: 10px 16px;
   border-radius: 12px;

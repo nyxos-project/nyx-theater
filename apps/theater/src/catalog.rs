@@ -369,8 +369,14 @@ static SNAPSHOT: std::sync::OnceLock<std::sync::RwLock<Arc<Snapshot>>> = std::sy
 pub fn snapshot() -> Arc<Snapshot> {
     SNAPSHOT.get_or_init(Default::default).read().unwrap().clone()
 }
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Changes when titles are added, changed or removed, not when only progress moves.
+pub fn revision() -> u64 {
+    REVISION.load(std::sync::atomic::Ordering::Acquire)
+}
 fn publish(snapshot: Arc<Snapshot>) {
     *SNAPSHOT.get_or_init(Default::default).write().unwrap() = snapshot;
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 #[derive(Default)]
 struct Index {

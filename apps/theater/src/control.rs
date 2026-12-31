@@ -85,7 +85,7 @@ pub fn next_up(show: &MediaItem) -> Option<MediaItem> {
         .into_iter()
         .map(servers::latest_watch)
         .collect();
-    episodes.sort_by_key(|e| (e.season_number.unwrap_or(0) == 0, e.season_number, e.episode_number));
+    episodes.sort_by_key(crate::library::episode_order);
     episodes
         .iter()
         .filter(|e| e.resume_ms() > 0)

@@ -54,7 +54,7 @@ pub fn refresh_servers() {
 }
 /// The sidebar's +.
 pub fn new_playlist() {
-    name_dialog(None, None);
+    name_dialog(None, vec![]);
 }
 pub fn selected_id() -> Option<String> {
     UI.with(|ui| ui.borrow().as_ref().and_then(|ui| ui.selected.clone()))
@@ -305,7 +305,7 @@ fn render() {
         if list.origin.is_none() {
             let rename = nyx_ui::widgets::icon_button("document-edit-symbolic", "Rename playlist");
             let selected = list.clone();
-            rename.connect_clicked(move |_| name_dialog(Some(selected.clone()), None));
+            rename.connect_clicked(move |_| name_dialog(Some(selected.clone()), vec![]));
             title_row.append(&rename);
             let delete = nyx_ui::widgets::icon_button("user-trash-symbolic", "Delete playlist");
             let selected = list.clone();
@@ -404,7 +404,7 @@ fn render() {
     } else {
         let toolbar = widgets::hbox(8);
         let new = nyx_ui::widgets::icon_button("list-add-symbolic", "New playlist");
-        new.connect_clicked(|_| name_dialog(None, None));
+        new.connect_clicked(|_| name_dialog(None, vec![]));
         toolbar.append(&new);
         let presets = gtk::Button::with_label("Add smart presets");
         presets.add_css_class("flat");
@@ -615,7 +615,7 @@ fn edit(id: String, change: impl FnOnce(&mut Playlist) + Send + 'static) {
         },
     );
 }
-fn name_dialog(existing: Option<Playlist>, item: Option<MediaItem>) {
+fn name_dialog(existing: Option<Playlist>, items: Vec<MediaItem>) {
     let (dialog, body) = widgets::dialog(if existing.is_some() { "Rename playlist" } else { "New playlist" }, 420);
     let name = gtk::Entry::new();
     name.set_placeholder_text(Some("Playlist name"));
@@ -645,7 +645,7 @@ fn name_dialog(existing: Option<Playlist>, item: Option<MediaItem>) {
             edit(list.id.clone(), move |list| list.title = title);
         } else {
             let mut list = Playlist::new(title);
-            if let Some(item) = &item {
+            for item in &items {
                 list.add(item.clone());
             }
             nyx_core::cmd::background(
@@ -700,7 +700,7 @@ fn delete_dialog(list: Playlist) {
     body.append(&actions);
     dialog.present();
 }
-pub fn add_dialog(item: MediaItem) {
+pub fn add_dialog(items: Vec<MediaItem>) {
     nyx_core::cmd::background(
         || Store::open()?.list(),
         move |result| {
@@ -717,11 +717,11 @@ pub fn add_dialog(item: MediaItem) {
             let (dialog, body) = widgets::dialog("Add to playlist", 440);
             for list in lists.into_iter().filter(|p| p.origin.is_none()) {
                 let button = gtk::Button::with_label(&list.title);
-                let selected = item.clone();
+                let selected = items.clone();
                 let weak = dialog.downgrade();
                 button.connect_clicked(move |_| {
-                    let item = selected.clone();
-                    edit(list.id.clone(), move |list| list.add(item));
+                    let items = selected.clone();
+                    edit(list.id.clone(), move |list| items.into_iter().for_each(|item| list.add(item)));
                     if let Some(d) = weak.upgrade() {
                         d.close();
                     }
@@ -734,7 +734,7 @@ pub fn add_dialog(item: MediaItem) {
                 if let Some(d) = weak.upgrade() {
                     d.close();
                 }
-                name_dialog(None, Some(item.clone()));
+                name_dialog(None, items.clone());
             });
             body.append(&new);
             let close = gtk::Button::with_label("Close");
@@ -800,7 +800,9 @@ pub fn can_step(delta: isize) -> bool {
             next_index(q.index, delta, q.entries.len()).is_some()
         });
     }
-    episode_neighbor(delta).is_some()
+    let Some(player) = window::player() else { return false };
+    let player = player.borrow();
+    player.media().is_some_and(|media| crate::library::has_neighbor(media, delta))
 }
 pub fn advance(delta: isize) {
     let (index, queued) = QUEUE.with(|q| {
