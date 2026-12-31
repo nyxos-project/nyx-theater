@@ -61,6 +61,16 @@ impl Playlist {
             self.entries.swap(index, next);
         }
     }
+    /// Put an entry just before or after another.
+    pub fn place_entry(&mut self, id: &str, target: &str, after: bool) {
+        if id == target || !self.entries.iter().any(|e| e.id == target) {
+            return;
+        }
+        let Some(from) = self.entries.iter().position(|e| e.id == id) else { return };
+        let entry = self.entries.remove(from);
+        let at = self.entries.iter().position(|e| e.id == target).expect("checked above") + usize::from(after);
+        self.entries.insert(at, entry);
+    }
 }
 pub struct Store(Connection);
 impl Store {
@@ -149,6 +159,20 @@ mod tests {
         let loaded = store.load(&list.id).unwrap();
         assert_eq!(loaded.entries.len(), 2);
         assert_eq!(loaded.entries[0].id, last);
+        let ids = |list: &Playlist| list.entries.iter().map(|e| e.media.title.clone()).collect::<Vec<_>>().join("");
+        let mut order = Playlist::new("Order".into());
+        for title in ["a", "b", "c", "d"] {
+            order.add(MediaItem { title: title.into(), ..media.clone() });
+        }
+        let id = |n: usize| order.entries[n].id.clone();
+        let (a, c, d) = (id(0), id(2), id(3));
+        order.place_entry(&a, &c, true);
+        assert_eq!(ids(&order), "bcad");
+        order.place_entry(&d, &c, false);
+        assert_eq!(ids(&order), "bdca");
+        order.place_entry(&d, &d, true);
+        order.place_entry(&d, "gone", true);
+        assert_eq!(ids(&order), "bdca");
         list.origin = Some(media.id);
         store.save(&list).unwrap();
         assert!(store.delete_local(&list.id).is_err());

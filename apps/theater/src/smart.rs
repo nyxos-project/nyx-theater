@@ -794,11 +794,16 @@ pub fn watchlist_items() -> Vec<MediaItem> {
     let Ok(bytes) = std::fs::read(watchlist_path()) else {
         return vec![];
     };
-    serde_json::from_slice::<Vec<MediaItem>>(&bytes)
-        .unwrap_or_default()
-        .into_iter()
-        .map(servers::latest_watch)
-        .collect()
+    let saved = serde_json::from_slice::<Vec<MediaItem>>(&bytes).unwrap_or_default();
+    let ids: std::collections::HashSet<_> = saved.iter().map(|i| i.id.clone()).collect();
+    let live = if ids.is_empty() { vec![] } else { servers::matching(|i| ids.contains(&i.id)) };
+    freshen(saved, live).into_iter().map(servers::latest_watch).collect()
+}
+/// Saved titles as the library has them now; the saved copy of one it doesn't have
+/// (its server is offline, or it's gone).
+fn freshen(saved: Vec<MediaItem>, live: Vec<MediaItem>) -> Vec<MediaItem> {
+    let mut live: HashMap<ItemId, MediaItem> = live.into_iter().map(|i| (i.id.clone(), i)).collect();
+    saved.into_iter().map(|item| live.remove(&item.id).unwrap_or(item)).collect()
 }
 
 fn save_watchlist(items: &[MediaItem]) {
@@ -1033,6 +1038,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn my_list_follows_the_library_and_keeps_what_it_lacks() {
+        let saved = vec![sample("1", MediaKind::Movie, "Old name", None, false), sample("2", MediaKind::Movie, "Offline", None, false)];
+        let live = vec![sample("1", MediaKind::Movie, "New name", Some(2020), true)];
+        let shown = freshen(saved, live);
+        assert_eq!(shown.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["New name", "Offline"]);
+        assert!(shown[0].watch.watched);
+    }
     #[test]
     fn generates_franchise_and_stats() {
         let mut m1 = sample("1", MediaKind::Movie, "Dune", Some(2021), true);

@@ -54,7 +54,7 @@ mod tests {
     #[test]
     fn snapshots_are_scoped_and_retagged_without_network() {
         let root = std::env::temp_dir().join(format!("theater-view-{}", uuid::Uuid::new_v4()));
-        let view = View { generation: 1, page: "home".into(), items: vec![], home: Some(Default::default()) };
+        let view = View { generation: 1, page: "home".into(), items: vec![], home: Some(Default::default()), episodes: vec![] };
         save(&root, "server-a/home", &view);
         assert_eq!(load(&root, "server-a/home", 42).unwrap().generation, 42);
         assert!(load(&root, "server-b/home", 42).is_none());
@@ -65,7 +65,7 @@ mod tests {
     #[test]
     fn keeps_only_the_newest_snapshots() {
         let root = std::env::temp_dir().join(format!("theater-view-{}", uuid::Uuid::new_v4()));
-        let view = View { generation: 1, page: "home".into(), items: vec![], home: Some(Default::default()) };
+        let view = View { generation: 1, page: "home".into(), items: vec![], home: Some(Default::default()), episodes: vec![] };
         for i in 0..5 {
             save(&root, &format!("k{i}"), &view);
             std::thread::sleep(std::time::Duration::from_millis(15));

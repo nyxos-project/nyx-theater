@@ -31,6 +31,12 @@
 - Memory: `main` caps glibc at 2 arenas and `trim_heap()` runs after a sync and a full
   catalog rebuild. Artwork off screen for `RELEASE_AFTER_SECS` drops its texture.
 - `mini_player.rs`: the live-video card shown while browsing with a video loaded.
+- The player page is always full screen: `window::enter_player` / `leave_player` are the
+  only ways in and out. Manual starts (`library::play_item`) enter it; automatic ones
+  (`play_queued`) stay where you are. `now_playing::set_stage` shows loading and errors.
+- `prefs.rs` is per thread: read settings on the GTK thread and pass them to workers.
+- `Prefs.series`: speed and tracks per show, newest 200, matched by language and title.
+- `seek_preview.rs`: the seek bar's bubble; pictures come from `PlaybackSource.previews`.
 - Test copies: `THEATER_APP_ID` overrides the application id.
 - `view_cache.rs`: prepared page snapshots, shown before live data; the newest 48 are kept.
 - `artwork.rs`: two disk readers, three network workers, JPEG (PNG with alpha) under
@@ -46,6 +52,9 @@
 - Credentials: `secret-tool` through stdin on workers with an 8 s deadline; never logged.
 - Checks: `cargo test -p nyx-theater -p nyx-plex -p nyx-jellyfin -p nyx-media-model
   -p nyx-media-cache`, and clippy `--all-targets -- -D warnings` on the same.
-- Not yet checked against live servers: conversion, bitmap subtitle timing, multipart
+- Plex takes `audioStreamID` only where it changes the user's saved choice, so changing
+  soundtrack during conversion is Jellyfin only.
+- Not yet checked against live servers: conversion and its quality and soundtrack, seek
+  pictures, Jellyfin media segments, bitmap subtitle timing, multipart
   transitions, reconciliation, up-next, the early-EOF reopen, incremental sync (the
   filters and counts are fixture-tested only) and Plex re-discovery.

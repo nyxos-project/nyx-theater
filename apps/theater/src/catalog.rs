@@ -173,6 +173,9 @@ pub struct View {
     pub page: String,
     pub items: Vec<MediaItem>,
     pub home: Option<Home>,
+    /// Episodes a search found, shown apart from the movies and shows.
+    #[serde(default)]
+    pub episodes: Vec<MediaItem>,
 }
 impl View {
     pub fn is_current(&self, generation: u64, page: &str) -> bool {
@@ -378,6 +381,7 @@ fn publish(snapshot: Arc<Snapshot>) {
     *SNAPSHOT.get_or_init(Default::default).write().unwrap() = snapshot;
     REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
+const MAX_EPISODES: usize = 40;
 #[derive(Default)]
 struct Index {
     groups: Arc<Snapshot>,
@@ -399,6 +403,27 @@ impl Index {
         }
         *published = snapshot.clone();
         self.groups = snapshot;
+    }
+    /// How well an episode matches: its title, or its title and show together ("office
+    /// dundies"). A show's name alone finds the show, not all its episodes.
+    fn episode_rank(&self, item: &MediaItem, query: &str) -> Option<u8> {
+        if item.kind != MediaKind::Episode {
+            return None;
+        }
+        let title = item.title.to_lowercase();
+        if title.contains(query) {
+            return Some(if title == query { 0 } else { 1 + u8::from(!title.starts_with(query)) });
+        }
+        let show = item.series.as_ref().and_then(|id| self.series.get(id))?;
+        let mut in_title = false;
+        for word in query.split_whitespace() {
+            if title.contains(word) {
+                in_title = true;
+            } else if !show.contains(word) {
+                return None;
+            }
+        }
+        (in_title && query.split_whitespace().any(|word| show.contains(word) && !title.contains(word))).then_some(3)
     }
     fn prepare(&mut self, request: Request) -> View {
         if let Some(mut items) = request.items {
@@ -436,7 +461,7 @@ impl Index {
                 })
                 .map(|(_, item)| item.clone())
         };
-        let mut view = View { generation: request.generation, page: request.page.clone(), items: vec![], home: None };
+        let mut view = View { generation: request.generation, page: request.page.clone(), items: vec![], home: None, episodes: vec![] };
         if matches!(request.page.as_str(), "home" | "discover") {
             let selected: Vec<_> = self.groups.iter().filter_map(|group| select(group, None)).collect();
             let mut home = Home { continuing: continuing_items(&selected), ..Default::default() };
@@ -564,6 +589,22 @@ impl Index {
                 }
                 view.items.retain(|item| crate::smart::matches_collection_category(item, &request.filter));
             }
+            if request.page == "search" && !request.query.is_empty() && !matches!(request.search_scope.as_str(), "movies" | "collections") {
+                let mut found: Vec<_> = self
+                    .groups
+                    .iter()
+                    .filter_map(|group| {
+                        let rank = group.sources.iter().filter_map(|i| self.episode_rank(i, &request.query)).min()?;
+                        Some((rank, select(group, Some(MediaKind::Episode))?))
+                    })
+                    .collect();
+                found.sort_by_cached_key(|(rank, e)| {
+                    let show = e.series.as_ref().and_then(|id| self.series.get(id)).cloned();
+                    (*rank, show, crate::library::episode_order(e))
+                });
+                found.truncate(MAX_EPISODES);
+                view.episodes = found.into_iter().map(|(_, episode)| episode).collect();
+            }
             if request.page == "search" && request.browse.sort == "relevance" && !request.query.is_empty() {
                 let q = &request.query;
                 view.items.sort_by_cached_key(|i| {
@@ -619,7 +660,7 @@ mod tests {
         mailbox.cancel();
         mailbox.submit(request(3));
         assert!(mailbox.0.0.lock().unwrap().request.is_none());
-        let view = View { generation: 2, page: "movies".into(), items: vec![], home: None };
+        let view = View { generation: 2, page: "movies".into(), items: vec![], home: None, episodes: vec![] };
         assert!(view.is_current(2, "movies"));
         assert!(!view.is_current(3, "movies"));
         assert!(!view.is_current(2, "home"));
@@ -692,6 +733,38 @@ mod tests {
         let view = index.prepare(progress);
         assert_eq!(index.groups.get(&id).unwrap().watch, watch);
         assert_eq!(view.items.iter().find(|i| i.id == id).unwrap().watch, watch);
+    }
+    #[test]
+    fn search_finds_episodes_apart_from_shows() {
+        let title = |kind: &str, id: &str, title: &str, show: Option<&str>| -> MediaItem {
+            serde_json::from_value(serde_json::json!({
+                "id": {"server": {"provider": "plex", "id": "s"}, "id": id}, "library_id": "1", "kind": kind, "title": title,
+                "summary": "", "external_ids": {}, "versions": [], "watch": {"position_ms": 0, "watched": false},
+                "series": show.map(|id| serde_json::json!({"server": {"provider": "plex", "id": "s"}, "id": id})),
+                "season_number": show.map(|_| 1), "episode_number": show.and_then(|_| id.parse::<u32>().ok()),
+            }))
+            .unwrap()
+        };
+        let mut index = Index::default();
+        let mut input = request(1);
+        input.items = Some(vec![
+            title("series", "50", "The Office", None),
+            title("episode", "2", "The Dundies", Some("50")),
+            title("episode", "3", "Office Olympics", Some("50")),
+            title("movie", "9", "Dundies: the film", None),
+        ]);
+        index.prepare(input);
+        let mut find = |query: &str| {
+            let mut search = request(2);
+            (search.page, search.query) = ("search".into(), query.into());
+            let view = index.prepare(search);
+            let titles = |items: Vec<MediaItem>| items.into_iter().map(|i| i.title).collect::<Vec<_>>();
+            (titles(view.items), titles(view.episodes))
+        };
+        assert_eq!(find("dundies"), (vec!["Dundies: the film".into()], vec!["The Dundies".to_owned()]));
+        assert_eq!(find("office dundies").1, ["The Dundies"]);
+        assert_eq!(find("office"), (vec!["The Office".into()], vec!["Office Olympics".to_owned()]));
+        assert!(find("absent").1.is_empty());
     }
     #[test]
     fn pending_progress_survives_a_newer_request() {

@@ -25,6 +25,8 @@ struct GridPage {
     empty_clear: gtk::Button,
     list_key: String,
     scroll_top_pending: Rc<Cell<bool>>,
+    /// The search page's episodes, under its movies and shows.
+    episodes: gtk::Box,
 }
 
 impl GridPage {
@@ -470,6 +472,7 @@ fn grid(key: &str) -> GridPage {
         empty_clear,
         list_key,
         scroll_top_pending: Rc::new(Cell::new(false)),
+        episodes: widgets::vbox(0),
     }
 }
 pub fn list_card(item: &MediaItem) -> gtk::Box {
@@ -801,6 +804,10 @@ pub fn build(stack: &gtk::Stack) {
         page.append(&toolbar);
         page.append(&chips);
         page.append(&grid_page.root);
+        if id == "search" {
+            grid_page.episodes.add_css_class("theater-search-episodes");
+            page.append(&grid_page.episodes);
+        }
         if let Some(bulk_bar) = bulk_bar_opt {
             page.append(&bulk_bar);
         }
@@ -881,6 +888,7 @@ pub fn build(stack: &gtk::Stack) {
             match grid_page {
                 Some(Some(gp)) => {
                     let mut items = view.items;
+                    let episodes = view.episodes;
                     if view.page == "search" {
                         let seerr_cached = UI.with(|u| {
                             let u = u.borrow();
@@ -915,7 +923,16 @@ pub fn build(stack: &gtk::Stack) {
                             }
                         })
                         .count();
-                    crate::browse_ui::count(&view.page, items.len(), rated);
+                    crate::browse_ui::count(&view.page, items.len() + episodes.len(), rated);
+                    if view.page == "search" {
+                        // With only episodes to show, they take the page.
+                        gp.root.set_visible(!items.is_empty() || episodes.is_empty());
+                        let count = episodes.len();
+                        let names: Vec<_> = episodes.iter().map(|e| (e.id.clone(), e.title.clone())).collect();
+                        if let Some(shelf) = row(&gp.episodes, "Episodes", episodes, Cards::Stills, Some(&names)) {
+                            shelf.set_sub(&count.to_string());
+                        }
+                    }
                     if items.is_empty() {
                         let has_filters = browse_state.filter != crate::browse::Filter::default() || !browse_state.source.is_empty();
                         let msg = if view.page == "search" {
@@ -2032,7 +2049,8 @@ fn hero(item: &MediaItem, count: usize, index: usize) -> gtk::Overlay {
     art.root
 }
 /// A wide still for Continue watching: how far you got and the time left.
-fn still_card(item: &MediaItem) -> (gtk::Widget, impl Fn(i32) + 'static) {
+/// A wide card; with `name`, that leads and an episode's show goes under it.
+fn still_card(item: &MediaItem, name: &str) -> (gtk::Widget, impl Fn(i32) + 'static) {
     let art = Artwork::new(240, 135, "video-x-generic-symbolic");
     art.root.add_css_class("theater-still");
     let keys = match item.kind {
@@ -2071,6 +2089,23 @@ fn still_card(item: &MediaItem) -> (gtk::Widget, impl Fn(i32) + 'static) {
         }
     });
     art.root.add_overlay(&play);
+    if resuming {
+        let again = gtk::Button::from_icon_name("view-refresh-symbolic");
+        again.add_css_class("still-play");
+        again.add_css_class("still-again");
+        again.set_halign(gtk::Align::End);
+        again.set_valign(gtk::Align::Start);
+        again.set_margin_end(36);
+        again.set_tooltip_text(Some("Play from start"));
+        again.update_property(&[gtk::accessible::Property::Label("Play from start")]);
+        let selected = item.clone();
+        again.connect_clicked(move |_| {
+            if !play_item(&selected, true) {
+                window::status("No playable video is available.");
+            }
+        });
+        art.root.add_overlay(&again);
+    }
     if let Some(badge) = crate::availability::badge_for(item) {
         let lbl = gtk::Label::new(Some(badge.label));
         lbl.add_css_class("seerr-badge");
@@ -2087,7 +2122,8 @@ fn still_card(item: &MediaItem) -> (gtk::Widget, impl Fn(i32) + 'static) {
     text.set_valign(gtk::Align::End);
     text.set_can_target(false);
     let (title, _, _) = nyx_media_model::tv::labels(item);
-    let name = widgets::label(&title, "still-title");
+    let show = (!name.is_empty()).then(|| title.clone());
+    let name = widgets::label(if name.is_empty() { &title } else { name }, "still-title");
     name.set_ellipsize(gtk::pango::EllipsizeMode::End);
     name.set_max_width_chars(1);
     text.append(&name);
@@ -2100,7 +2136,7 @@ fn still_card(item: &MediaItem) -> (gtk::Widget, impl Fn(i32) + 'static) {
         (Some(s), Some(e)) if item.kind == MediaKind::Episode => Some(format!("S{s} · E{e}")),
         _ => item.year.map(|y| y.to_string()),
     };
-    let sub = widgets::label(&place.into_iter().chain(left).collect::<Vec<_>>().join(" · "), "still-sub");
+    let sub = widgets::label(&show.into_iter().chain(place).chain(left).collect::<Vec<_>>().join(" · "), "still-sub");
     sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
     sub.set_max_width_chars(1);
     text.append(&sub);
@@ -2190,7 +2226,7 @@ fn row(
                 }
                 let card: gtk::Widget = match style {
                     Cards::Stills => {
-                        let (card, size) = still_card(&item);
+                        let (card, size) = still_card(&item, &description);
                         row.shelf.track(&card, size);
                         card
                     }
@@ -3284,7 +3320,7 @@ fn show_item_menu(anchor: &gtk::Widget, x: f64, y: f64, item: MediaItem, show_de
                 window::status("No playable video is available.");
             }
         });
-        if item.watch.position_ms > 0 && matches!(item.kind, MediaKind::Movie | MediaKind::Episode) {
+        if item.resume_ms() > 0 && matches!(item.kind, MediaKind::Movie | MediaKind::Episode) {
             let selected = item.clone();
             menu_action(&popover, &menu, "Play from start", move || {
                 if !play_item(&selected, true) {
@@ -3380,6 +3416,9 @@ pub fn set_watched(item: &MediaItem, watched: bool) {
                 window::status(if watched { "Marked watched" } else { "Marked unwatched" });
                 servers::playback_watch(item, revision);
                 rerender_current();
+                if window::page() == "watchlist" {
+                    render_watchlist();
+                }
             }
             Err(e) => window::status(&e.to_string()),
         },

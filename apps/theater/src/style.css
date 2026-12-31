@@ -669,6 +669,12 @@ window.theater-window .settings-dialog .settings-option button.icon-button:hover
   color: @theme_text;
 }
 .theater-window .theater-seek-preview picture { border-radius: 6px; }
+.theater-window .dragging { opacity: 0.4; }
+.theater-window .theater-entry-row.drop-before { box-shadow: inset 0 2px @theme_accent; }
+.theater-window .theater-entry-row.drop-after { box-shadow: inset 0 -2px @theme_accent; }
+.theater-window .theater-entry-poster.drop-before { box-shadow: inset 2px 0 @theme_accent; }
+.theater-window .theater-entry-poster.drop-after { box-shadow: inset -2px 0 @theme_accent; }
+.theater-window .theater-search-episodes { margin: 0 20px 16px; }
 .theater-window .theater-bulk-bar {
   padding: 10px 16px;
   border-radius: 12px;

@@ -13,8 +13,14 @@ struct Ui {
     /// The playlist back last closed, which forward reopens.
     closed: Option<String>,
     query: String,
+    /// What the open playlist's own box is narrowed to.
+    filter: String,
+    /// The open playlist's list and poster scrollers, to keep their place when it changes.
+    scrolls: Option<(String, [glib::WeakRef<gtk::ScrolledWindow>; 2])>,
     generation: u64,
 }
+/// Playlists longer than this get a box to narrow them.
+const FILTER_FROM: usize = 12;
 #[derive(Default)]
 struct Queue {
     entries: Vec<Entry>,
@@ -30,7 +36,7 @@ pub fn build(stack: &gtk::Stack) {
     stack.add_named(&page.root, Some("playlists"));
     UI.with(|ui| {
         *ui.borrow_mut() =
-            Some(Ui { body: page.body, lists: vec![], selected: None, closed: None, query: String::new(), generation: 0 })
+            Some(Ui { body: page.body, lists: vec![], selected: None, closed: None, query: String::new(), filter: String::new(), scrolls: None, generation: 0 })
     });
 }
 pub fn search(query: &str) {
@@ -259,6 +265,9 @@ fn select(id: Option<String>) {
             if id.is_some() {
                 ui.closed = None;
             }
+            if ui.selected != id {
+                ui.filter.clear();
+            }
             ui.selected = id;
         }
     });
@@ -268,6 +277,12 @@ fn render() {
     let state =
         UI.with(|ui| ui.borrow().as_ref().map(|ui| (ui.body.clone(), ui.lists.clone(), ui.selected.clone(), ui.query.clone())));
     let Some((body, lists, selected, query)) = state else { return };
+    let places = UI.with(|ui| {
+        let ui = ui.borrow();
+        let (id, scrolls) = ui.as_ref()?.scrolls.as_ref()?;
+        let place = |s: &glib::WeakRef<gtk::ScrolledWindow>| s.upgrade().map_or(0.0, |s| s.vadjustment().value());
+        (selected.as_ref() == Some(id)).then(|| [place(&scrolls[0]), place(&scrolls[1])])
+    });
     while let Some(child) = body.first_child() {
         body.remove(&child);
     }
@@ -346,19 +361,48 @@ fn render() {
         }
         let list = Rc::new(list);
         let model = gtk::gio::ListStore::new::<glib::BoxedAnyObject>();
-        let entries: Vec<usize> = (0..list.entries.len())
-            .filter(|&i| query.is_empty() || list.entries[i].media.title.to_lowercase().contains(&query))
-            .collect();
-        for index in entries {
-            model.append(&glib::BoxedAnyObject::new(index));
+        let filter = UI.with(|ui| ui.borrow().as_ref().map(|ui| ui.filter.clone()).unwrap_or_default());
+        // Moving entries among only some of them would put them somewhere unexpected.
+        let narrowed = Rc::new(std::cell::Cell::new(false));
+        let fill = {
+            let (model, list, narrowed) = (model.clone(), list.clone(), narrowed.clone());
+            move |filter: &str| {
+                narrowed.set(!query.is_empty() || !filter.is_empty());
+                let shown: Vec<_> = (0..list.entries.len())
+                    .filter(|&i| matches_filter(&list.entries[i].media, &query) && matches_filter(&list.entries[i].media, filter))
+                    .map(glib::BoxedAnyObject::new)
+                    .collect();
+                model.splice(0, model.n_items(), &shown);
+            }
+        };
+        fill(&filter);
+        if list.entries.len() > FILTER_FROM {
+            let entry = gtk::SearchEntry::new();
+            entry.set_placeholder_text(Some("Filter this playlist"));
+            entry.set_text(&filter);
+            entry.set_halign(gtk::Align::Start);
+            entry.set_width_chars(28);
+            entry.set_margin_top(8);
+            entry.connect_search_changed(move |entry| {
+                let filter = entry.text().trim().to_lowercase();
+                let changed = UI.with(|ui| {
+                    ui.borrow_mut().as_mut().is_some_and(|ui| std::mem::replace(&mut ui.filter, filter.clone()) != filter)
+                });
+                if changed {
+                    fill(&filter);
+                }
+            });
+            entry.connect_stop_search(|entry| entry.set_text(""));
+            header.append(&entry);
         }
         let factory = gtk::SignalListItemFactory::new();
         let list_data = list.clone();
+        let row_narrowed = narrowed.clone();
         factory.connect_bind(move |_, row| {
             let row = row.downcast_ref::<gtk::ListItem>().expect("playlist row");
             let Some(value) = row.item().and_downcast::<glib::BoxedAnyObject>() else { return };
             let index = *value.borrow::<usize>();
-            row.set_child(Some(&entry_row(&list_data, index, &list_data.entries[index])));
+            row.set_child(Some(&entry_row(&list_data, index, &list_data.entries[index], &row_narrowed)));
         });
         factory.connect_unbind(|_, row| {
             if let Some(row) = row.downcast_ref::<gtk::ListItem>() {
@@ -376,11 +420,12 @@ fn render() {
             .build();
         views.add_named(&scroll, Some("list"));
         let poster_factory = gtk::SignalListItemFactory::new();
+        let poster_data = list.clone();
         poster_factory.connect_bind(move |_, row| {
             let row = row.downcast_ref::<gtk::ListItem>().expect("playlist poster");
             let Some(value) = row.item().and_downcast::<glib::BoxedAnyObject>() else { return };
             let index = *value.borrow::<usize>();
-            row.set_child(Some(&entry_poster(&list, index, &list.entries[index])));
+            row.set_child(Some(&entry_poster(&poster_data, index, &poster_data.entries[index], &narrowed)));
         });
         poster_factory.connect_unbind(|_, row| {
             if let Some(row) = row.downcast_ref::<gtk::ListItem>() {
@@ -401,6 +446,24 @@ fn render() {
         views.add_named(&poster_scroll, Some("posters"));
         views.set_visible_child_name(if selected_view { "list" } else { "posters" });
         body.append(&views);
+        UI.with(|ui| {
+            if let Some(ui) = ui.borrow_mut().as_mut() {
+                ui.scrolls = Some((list.id.clone(), [scroll.downgrade(), poster_scroll.downgrade()]));
+            }
+        });
+        if let Some(places) = places {
+            // The rows get their heights over the next frames.
+            for wait in [0, 60, 160] {
+                let scrolls = [scroll.downgrade(), poster_scroll.downgrade()];
+                glib::timeout_add_local_once(std::time::Duration::from_millis(wait), move || {
+                    for (scroll, place) in scrolls.iter().zip(places) {
+                        if let Some(scroll) = scroll.upgrade().filter(|_| place > 0.0) {
+                            scroll.vadjustment().set_value(place);
+                        }
+                    }
+                });
+            }
+        }
     } else {
         let toolbar = widgets::hbox(8);
         let new = nyx_ui::widgets::icon_button("list-add-symbolic", "New playlist");
@@ -497,7 +560,63 @@ fn render() {
         );
     }
 }
-fn entry_row(list: &Rc<Playlist>, position: usize, entry: &Entry) -> gtk::Box {
+fn matches_filter(media: &MediaItem, filter: &str) -> bool {
+    filter.is_empty()
+        || media.title.to_lowercase().contains(filter)
+        || media.tv.series_title.as_ref().is_some_and(|show| show.to_lowercase().contains(filter))
+}
+/// Let an entry be dragged to another place in its playlist; `down` is for rows, whose
+/// halves are top and bottom rather than left and right.
+fn allow_drag(widget: &gtk::Box, list: &Rc<Playlist>, entry: &Entry, narrowed: &Rc<std::cell::Cell<bool>>, down: bool) {
+    let source = gtk::DragSource::new();
+    source.set_actions(gtk::gdk::DragAction::MOVE);
+    let (id, fixed) = (entry.id.clone(), narrowed.clone());
+    source.connect_prepare(move |_, _, _| {
+        (!fixed.get()).then(|| gtk::gdk::ContentProvider::for_value(&format!("nyx-theater-entry:{id}").to_value()))
+    });
+    source.connect_drag_begin(|source, _| {
+        if let Some(widget) = source.widget() {
+            source.set_icon(Some(&gtk::WidgetPaintable::new(Some(&widget))), 24, 24);
+            widget.add_css_class("dragging");
+        }
+    });
+    source.connect_drag_end(|source, _, _| {
+        if let Some(widget) = source.widget() {
+            widget.remove_css_class("dragging");
+        }
+    });
+    widget.add_controller(source);
+    let target = gtk::DropTarget::new(glib::Type::STRING, gtk::gdk::DragAction::MOVE);
+    let after = move |target: &gtk::DropTarget, x: f64, y: f64| {
+        target.widget().is_some_and(|w| if down { y > f64::from(w.height()) / 2.0 } else { x > f64::from(w.width()) / 2.0 })
+    };
+    fn unmark(target: &gtk::DropTarget) {
+        if let Some(widget) = target.widget() {
+            for class in ["drop-before", "drop-after"] {
+                widget.remove_css_class(class);
+            }
+        }
+    }
+    target.connect_motion(move |target, x, y| {
+        unmark(target);
+        if let Some(widget) = target.widget() {
+            widget.add_css_class(if after(target, x, y) { "drop-after" } else { "drop-before" });
+        }
+        gtk::gdk::DragAction::MOVE
+    });
+    target.connect_leave(unmark);
+    let (list, here) = (list.id.clone(), entry.id.clone());
+    target.connect_drop(move |target, value, x, y| {
+        unmark(target);
+        let Ok(value) = value.get::<String>() else { return false };
+        let Some(moved) = value.strip_prefix("nyx-theater-entry:").map(String::from) else { return false };
+        let (here, after) = (here.clone(), after(target, x, y));
+        edit(list.clone(), move |list| list.place_entry(&moved, &here, after));
+        true
+    });
+    widget.add_controller(target);
+}
+fn entry_row(list: &Rc<Playlist>, position: usize, entry: &Entry, narrowed: &Rc<std::cell::Cell<bool>>) -> gtk::Box {
     let line = widgets::hbox(8);
     let media = servers::latest_watch(entry.media.clone());
     let card = crate::library::list_card(&media);
@@ -508,9 +627,11 @@ fn entry_row(list: &Rc<Playlist>, position: usize, entry: &Entry) -> gtk::Box {
         line.append(&widgets::label("Offline", "dim"));
     }
     if list.origin.is_none() && list.smart_rule.is_none() {
+        line.add_css_class("theater-entry-row");
+        allow_drag(&line, list, entry, narrowed, true);
         for (icon, delta) in [("go-up-symbolic", -1), ("go-down-symbolic", 1)] {
             let button = nyx_ui::widgets::icon_button(icon, if delta < 0 { "Move up" } else { "Move down" });
-            button.set_sensitive(if delta < 0 { position > 0 } else { position + 1 < list.entries.len() });
+            button.set_sensitive(!narrowed.get() && if delta < 0 { position > 0 } else { position + 1 < list.entries.len() });
             let (id, key) = (list.id.clone(), entry.id.clone());
             button.connect_clicked(move |_| {
                 let key = key.clone();
@@ -528,15 +649,17 @@ fn entry_row(list: &Rc<Playlist>, position: usize, entry: &Entry) -> gtk::Box {
     }
     line
 }
-fn entry_poster(list: &Rc<Playlist>, position: usize, entry: &Entry) -> gtk::Box {
+fn entry_poster(list: &Rc<Playlist>, position: usize, entry: &Entry, narrowed: &Rc<std::cell::Cell<bool>>) -> gtk::Box {
     let media = servers::latest_watch(entry.media.clone());
     let (art, card) = crate::library::poster_card(&media, false);
     crate::artwork::load_poster(&art, &media, 420, 630);
     if list.origin.is_none() && list.smart_rule.is_none() {
+        card.root.add_css_class("theater-entry-poster");
+        allow_drag(&card.root, list, entry, narrowed, false);
         let actions = widgets::hbox(4);
         for (icon, delta) in [("go-up-symbolic", -1), ("go-down-symbolic", 1)] {
             let button = nyx_ui::widgets::icon_button(icon, if delta < 0 { "Move up" } else { "Move down" });
-            button.set_sensitive(if delta < 0 { position > 0 } else { position + 1 < list.entries.len() });
+            button.set_sensitive(!narrowed.get() && if delta < 0 { position > 0 } else { position + 1 < list.entries.len() });
             let (id, key) = (list.id.clone(), entry.id.clone());
             button.connect_clicked(move |_| {
                 let key = key.clone();

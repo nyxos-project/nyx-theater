@@ -40,7 +40,7 @@ This installs mpv, FFmpeg and libsecret if they're missing, builds with Cargo, a
   runtime, play count, quality, shuffle and more), filters (watch state, genre, year,
   runtime, rating, certification, source and library, format, languages, edition, people,
   studio, collection, TV status) and saved views. Poster size is Small, Medium or Large.
-- **Search** across both servers.
+- **Search** across both servers, with matching episodes in their own row.
 - Titles on both servers appear once when their TMDB, IMDb or TVDB ids match; each keeps
   its own editions, versions and watch state. Titles are never matched by name alone.
 - **Details:** ratings, cast and crew with filmographies, related titles, trailers, the
@@ -69,7 +69,7 @@ This installs mpv, FFmpeg and libsecret if they're missing, builds with Cargo, a
   or stopped (Settings → Theater window → Play the next episode).
 - If a stream drops partway, it's reopened where it stopped.
 - **Playlists:** your server playlists (read-only) and Theater's own lists, which can mix
-  both servers, repeat entries and be reordered.
+  both servers, repeat entries and be reordered by dragging. Long ones have a filter box.
 - Local video files open with Ctrl+O, from the command line, or from the file manager.
 
 ## Watch state
