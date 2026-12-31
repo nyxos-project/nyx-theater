@@ -3497,11 +3497,15 @@ fn start_playback(item: MediaItem, version: String, from_start: bool, choice: &s
     let mode = if choice == "transcode" { PlaybackMode::Transcode } else { PlaybackMode::Direct };
     let auto_transcode = choice == "auto";
     let (c, i, selected) = (client.clone(), item.clone(), version.clone());
+    let quality = crate::playback::conversion_quality();
+    let audio = prefs::for_series(&item).as_ref().and_then(crate::playback::audio_language);
     nyx_core::cmd::background(
         move || {
             let resolve = |mode| {
                 c.resolve(PlaybackRequest {
                     burn_subtitle: None,
+                    quality,
+                    audio: audio.clone(),
                     item: i.id.clone(),
                     version_id: selected.clone(),
                     position_ms: resume_ms.saturating_sub(3000),

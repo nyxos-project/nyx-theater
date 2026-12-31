@@ -23,6 +23,8 @@ thread_local! {
     static PLAYING: Cell<bool> = const { Cell::new(false) };
     static MINUTES: Cell<u32> = const { Cell::new(0) };
     static ENDS: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Stop when what's playing ends, instead of at a time.
+    static AFTER_THIS: Cell<bool> = const { Cell::new(false) };
     static SOURCE: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
     static GEN: Cell<u64> = const { Cell::new(0) };
 }
@@ -49,6 +51,18 @@ pub fn remaining_secs() -> Option<u64> {
         let d = ends.saturating_duration_since(Instant::now());
         (d.as_millis() as u64).div_ceil(1000)
     })
+}
+
+pub fn stops_after_this() -> bool {
+    AFTER_THIS.get()
+}
+/// What was playing ended with "after this" chosen: stop here, and sleep like the timer.
+pub fn finish_after_this(player: &Rc<RefCell<Playback>>) {
+    cancel_timer();
+    fire(player);
+}
+pub fn forget_after_this() {
+    AFTER_THIS.set(false);
 }
 
 /// Inhibit idle and suspend while a title is actually playing.
@@ -87,12 +101,23 @@ pub fn install_button(player: &Rc<RefCell<Playback>>) -> (gtk::MenuButton, gtk::
         hint.set_xalign(0.0);
         content.append(&hint);
         let selected = selected_minutes();
+        let episode = p.borrow().media().is_some_and(|m| m.kind == nyx_media_model::MediaKind::Episode);
         for minutes in std::iter::once(0).chain(INTERVALS_MIN.iter().copied()) {
             let (p, pop) = (p.clone(), pop.clone());
-            content.append(&choice(&interval_label(minutes), "", selected == minutes, move || {
+            let chosen = selected == minutes && !(minutes == 0 && stops_after_this());
+            let after = (minutes == 0).then(|| pop.clone());
+            content.append(&choice(&interval_label(minutes), "", chosen, move || {
                 arm(minutes, &p);
                 pop.popdown();
             }));
+            if let Some(pop) = after {
+                let label = if episode { "After this episode" } else { "After this video" };
+                content.append(&choice(label, "", stops_after_this(), move || {
+                    cancel_timer();
+                    AFTER_THIS.set(true);
+                    pop.popdown();
+                }));
+            }
         }
     });
     (button, readout)
@@ -104,6 +129,10 @@ pub fn refresh_button(button: &gtk::MenuButton, readout: &gtk::Label) {
             let text = remaining_text(secs);
             readout.set_text(&text);
             button.set_tooltip_text(Some(&format!("Stops in {text}")));
+        }
+        None if stops_after_this() => {
+            readout.set_text("After this");
+            button.set_tooltip_text(Some("Stops when this ends"));
         }
         None => {
             readout.set_text("");
@@ -143,6 +172,7 @@ fn bump_timer() {
     GEN.set(GEN.get().wrapping_add(1));
     MINUTES.set(0);
     ENDS.set(None);
+    AFTER_THIS.set(false);
 }
 
 fn fire(player: &Rc<RefCell<Playback>>) {

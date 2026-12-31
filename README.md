@@ -53,11 +53,17 @@ This installs mpv, FFmpeg and libsecret if they're missing, builds with Cargo, a
 
 - Videos open full screen. Esc, F or a double-click goes back to browsing, with the video
   carrying on in a small player that opens full screen again when clicked.
-- Direct Play, or conversion to 1080p when a file can't play directly (Automatic tries
+- Direct Play, or conversion when a file can't play directly (Automatic tries
   Direct Play, then conversion, then other copies of the same edition).
+- The Picture menu picks a conversion quality, from 1080p at 20 Mbps to 480p at 2 Mbps, or
+  the original file. While Jellyfin converts, the Sound menu can change its soundtrack.
+- Pointing at the seek bar shows the time, the chapter and, when the server has made them,
+  a preview picture.
+- The sleep timer stops after a set time, or when the episode ends.
 - Resume a few seconds before where you stopped; progress goes back to the server.
 - Audio and subtitle tracks (Jellyfin text subtitles, or burned-in bitmap subtitles),
-  speed and chapters. Videos start without subtitles unless Settings → Viewing
+  speed and chapters. A show keeps its speed, soundtrack and subtitle choice from one
+  episode to the next. Videos start without subtitles unless Settings → Viewing
   → Show subtitles automatically is on.
 - When an episode ends, the next one plays after a 10-second countdown that can be skipped
   or stopped (Settings → Theater window → Play the next episode).

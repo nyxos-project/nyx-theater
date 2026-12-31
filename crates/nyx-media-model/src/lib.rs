@@ -192,6 +192,89 @@ pub struct PlaybackRequest {
     pub position_ms: u64,
     pub mode: PlaybackMode,
     pub burn_subtitle: Option<i64>,
+    /// How large a converted picture may be; Direct Play ignores it.
+    pub quality: ConversionQuality,
+    /// The sound a conversion should carry; None leaves it to the server.
+    pub audio: Option<AudioPick>,
+}
+/// The largest picture and video bitrate a server converts to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversionQuality {
+    pub height: u32,
+    pub kbps: u32,
+}
+impl ConversionQuality {
+    pub const ALL: [Self; 5] = [
+        Self { height: 1080, kbps: 20_000 },
+        Self { height: 1080, kbps: 12_000 },
+        Self { height: 1080, kbps: 8_000 },
+        Self { height: 720, kbps: 4_000 },
+        Self { height: 480, kbps: 2_000 },
+    ];
+    pub fn width(self) -> u32 {
+        match self.height {
+            480 => 854,
+            height => height * 16 / 9,
+        }
+    }
+    /// How settings store it, such as `1080p-8`.
+    pub fn key(self) -> String {
+        format!("{}p-{}", self.height, self.kbps / 1000)
+    }
+    pub fn from_key(key: &str) -> Self {
+        Self::ALL.into_iter().find(|q| q.key() == key).unwrap_or_default()
+    }
+}
+impl Default for ConversionQuality {
+    fn default() -> Self {
+        Self { height: 1080, kbps: 8_000 }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioPick {
+    /// A stream by the server's number.
+    Stream(i64),
+    /// The first stream in this language.
+    Language(String),
+}
+/// A soundtrack the server can convert with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioStream {
+    pub id: i64,
+    pub title: String,
+    pub language: String,
+    pub selected: bool,
+}
+/// Small pictures of the video, for the seek bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Previews {
+    /// One picture for each moment asked for.
+    Frames { path: String },
+    /// Numbered sheets, each a grid of pictures taken `interval_ms` apart.
+    Sheets { path: String, query: String, columns: u32, rows: u32, width: u32, height: u32, interval_ms: u64, count: u32 },
+}
+/// Where to fetch a moment's picture, and its x, y, width and height within it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewSpot {
+    pub path: String,
+    pub crop: Option<[u32; 4]>,
+}
+impl Previews {
+    pub fn at(&self, position_ms: u64) -> PreviewSpot {
+        match self {
+            // Rounded, so nearby moments share one download.
+            Self::Frames { path } => PreviewSpot { path: format!("{path}/{}", position_ms / 5_000 * 5_000), crop: None },
+            Self::Sheets { path, query, columns, rows, width, height, interval_ms, count } => {
+                let index = (position_ms / (*interval_ms).max(1)).min(u64::from(count.saturating_sub(1))) as u32;
+                let (columns, per_sheet) = ((*columns).max(1), (columns * rows).max(1));
+                let (sheet, tile) = (index / per_sheet, index % per_sheet);
+                PreviewSpot {
+                    path: format!("{path}/{sheet}.jpg?{query}"),
+                    crop: Some([tile % columns * width, tile / columns * height, *width, *height]),
+                }
+            }
+        }
+    }
 }
 
 /// A provider subtitle URL is ephemeral and must never enter metadata caches or logs.
@@ -223,6 +306,9 @@ pub struct PlaybackSource {
     pub burned_subtitle: Option<i64>,
     /// Where the intro and credits are in the whole item, when the server knows.
     pub markers: Vec<Marker>,
+    /// Soundtracks a conversion can use; empty when the server offers no choice.
+    pub audio: Vec<AudioStream>,
+    pub previews: Option<Previews>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -280,6 +366,33 @@ impl std::fmt::Debug for Secret {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn previews_find_the_sheet_and_tile() {
+        let frames = Previews::Frames { path: "/library/parts/8/indexes/sd".into() };
+        assert_eq!(frames.at(12_345).path, "/library/parts/8/indexes/sd/10000");
+        let sheets = Previews::Sheets {
+            path: "Videos/a/Trickplay/320".into(),
+            query: "mediaSourceId=b".into(),
+            columns: 10,
+            rows: 10,
+            width: 320,
+            height: 180,
+            interval_ms: 10_000,
+            count: 130,
+        };
+        let spot = sheets.at(1_130_000);
+        assert_eq!(spot.path, "Videos/a/Trickplay/320/1.jpg?mediaSourceId=b");
+        assert_eq!(spot.crop, Some([960, 180, 320, 180]));
+        // Past the last picture, the last one.
+        assert_eq!(sheets.at(9_000_000).crop, Some([2880, 360, 320, 180]));
+    }
+    #[test]
+    fn conversion_quality_keys_round_trip() {
+        for quality in ConversionQuality::ALL {
+            assert_eq!(ConversionQuality::from_key(&quality.key()), quality);
+        }
+        assert_eq!(ConversionQuality::from_key("").key(), "1080p-8");
+    }
     #[test]
     fn rewatches_resume_and_finished_titles_restart() {
         let mut item = MediaItem {

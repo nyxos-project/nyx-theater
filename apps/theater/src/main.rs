@@ -25,6 +25,7 @@ mod rating_icons;
 mod rating_index;
 mod reconcile;
 mod rich_details;
+mod seek_preview;
 mod seerr;
 mod servers;
 mod settings;

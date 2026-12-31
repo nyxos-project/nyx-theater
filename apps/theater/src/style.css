@@ -661,6 +661,14 @@ window.theater-window .settings-dialog .settings-option button.icon-button:hover
   outline: 2px solid @theme_accent;
   outline-offset: 2px;
 }
+.theater-window .theater-seek-preview {
+  padding: 6px;
+  border-radius: 10px;
+  background: alpha(@theme_bg, 0.94);
+  border: 1px solid @sheet_line;
+  color: @theme_text;
+}
+.theater-window .theater-seek-preview picture { border-radius: 6px; }
 .theater-window .theater-bulk-bar {
   padding: 10px 16px;
   border-radius: 12px;

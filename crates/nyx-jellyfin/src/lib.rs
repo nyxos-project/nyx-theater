@@ -351,6 +351,10 @@ impl Client {
         id(&item.id).map(|_| ())
     }
     pub fn detail(&self, item: &ItemId) -> Result<MediaItem> {
+        self.detail_value(item).map(|(item, _)| item)
+    }
+    /// The title, with what the server sent for it.
+    fn detail_value(&self, item: &ItemId) -> Result<(MediaItem, Value)> {
         self.validate(item)?;
         let raw = self.get(&format!("Items/{}", item.id), &[("userId", self.user.clone())])?;
         let mut full = parse_item(&raw, &self.server, "").ok_or_else(invalid)?;
@@ -425,11 +429,36 @@ impl Client {
                 full.watch = watch
             }
         }
-        Ok(full)
+        Ok((full, raw))
+    }
+    /// A seek preview sheet, from the paths in [`Previews`].
+    pub fn preview(&self, value: &str) -> Result<Vec<u8>> {
+        let (path, query) = value.split_once('?').ok_or_else(invalid)?;
+        let parts: Vec<_> = path.split('/').collect();
+        let source = query.strip_prefix("mediaSourceId=").ok_or_else(invalid)?;
+        if parts.len() != 5
+            || parts[0] != "Videos"
+            || id(parts[1]).is_err()
+            || parts[2] != "Trickplay"
+            || parts[3].parse::<u32>().is_err()
+            || !parts[4].strip_suffix(".jpg").is_some_and(|n| n.parse::<u32>().is_ok())
+        {
+            return Err(invalid());
+        }
+        let response = response(
+            self.http
+                .get(self.url(path)?)
+                .headers(headers(&self.device, Some(&self.token))?)
+                .query(&[("mediaSourceId", source)])
+                .send(),
+        )?;
+        let mut bytes = vec![];
+        response.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| ProviderError::Offline)?;
+        if bytes.len() > 8 * 1024 * 1024 { Err(invalid()) } else { Ok(bytes) }
     }
     pub fn resolve(&self, request: PlaybackRequest) -> Result<PlaybackSource> {
         self.validate(&request.item)?;
-        let metadata = self.detail(&request.item)?;
+        let (metadata, raw) = self.detail_value(&request.item)?;
         let version = metadata.versions.iter().find(|version| version.id == request.version_id).ok_or(ProviderError::NotFound)?;
         let has_duration =
             metadata.duration_ms.is_some() || (version.parts.len() > 1 && version.part_durations_ms.iter().all(|&d| d > 0));
@@ -450,6 +479,8 @@ impl Client {
             position_ms: clamped.saturating_sub(start),
             mode: request.mode,
             burn_subtitle: request.burn_subtitle,
+            quality: request.quality,
+            audio: request.audio,
         };
         let mut result = if request.mode == PlaybackMode::Transcode {
             self.transcode_source(&part)?
@@ -488,6 +519,8 @@ impl Client {
                 part_end_ms: None,
                 burned_subtitle: None,
                 markers: vec![],
+                audio: audio_streams(source, None),
+                previews: None,
             }
         };
         result.stream_offset_ms = if request.mode == PlaybackMode::Transcode { clamped } else { start };
@@ -495,6 +528,7 @@ impl Client {
         // Segments are timed within one file, so they'd be wrong for a film in parts.
         if version.parts.len() == 1 {
             result.markers = self.segments(&request.item);
+            result.previews = previews(&raw["Trickplay"], part_id, source_id);
         }
         result.part_end_ms = (version.parts.len() > 1).then_some(start + durations[index]);
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -509,16 +543,18 @@ impl Client {
     }
     fn transcode_source(&self, request: &PlaybackRequest) -> Result<PlaybackSource> {
         let ticks = request.position_ms.checked_mul(10_000).ok_or_else(invalid)?;
+        let (width, height) = (request.quality.width().to_string(), request.quality.height.to_string());
+        let bitrate = u64::from(request.quality.kbps) * 1000 + AUDIO_BITRATE;
         // Progressive Matroska keeps authentication on one URL, without HLS subrequests.
         let body = json!({"UserId":self.user,"MediaSourceId":request.version_id,"StartTimeTicks":ticks,
             "EnableDirectPlay":false,"EnableDirectStream":false,"EnableTranscoding":true,
             "AllowVideoStreamCopy":false,"AllowAudioStreamCopy":false,"AutoOpenLiveStream":false,
-            "MaxStreamingBitrate":8192000,"MaxAudioChannels":2,"SubtitleStreamIndex":request.burn_subtitle.unwrap_or(-1),"AlwaysBurnInSubtitleWhenTranscoding":request.burn_subtitle.is_some_and(|index|index>=0),
-            "DeviceProfile":{"Name":"Theater","MaxStreamingBitrate":8192000,"DirectPlayProfiles":[],
+            "MaxStreamingBitrate":bitrate,"MaxAudioChannels":2,"SubtitleStreamIndex":request.burn_subtitle.unwrap_or(-1),"AlwaysBurnInSubtitleWhenTranscoding":request.burn_subtitle.is_some_and(|index|index>=0),
+            "DeviceProfile":{"Name":"Theater","MaxStreamingBitrate":bitrate,"DirectPlayProfiles":[],
                 "TranscodingProfiles":[{"Type":"Video","Container":"mkv","Protocol":"http","VideoCodec":"h264","AudioCodec":"aac","MaxAudioChannels":"2","Context":"Streaming","CopyTimestamps":false,"TranscodeSeekInfo":"Auto"}],
                 "CodecProfiles":[{"Type":"Video","Codec":"h264","Conditions":[
-                    {"Condition":"LessThanEqual","Property":"Width","Value":"1920","IsRequired":true},
-                    {"Condition":"LessThanEqual","Property":"Height","Value":"1080","IsRequired":true}]}],
+                    {"Condition":"LessThanEqual","Property":"Width","Value":width,"IsRequired":true},
+                    {"Condition":"LessThanEqual","Property":"Height","Value":height,"IsRequired":true}]}],
                 "SubtitleProfiles":[{"Format":"srt","Method":"External"},{"Format":"ass","Method":"External"},{"Format":"vtt","Method":"External"},{"Format":"pgssub","Method":"Encode"},{"Format":"dvdsub","Method":"Encode"},{"Format":"dvbsub","Method":"Encode"}]}});
         let info = json_body(response(
             self.http
@@ -543,7 +579,9 @@ impl Client {
             ));
         }
         let session = id(info["PlaySessionId"].as_str().ok_or_else(invalid)?)?.to_owned();
-        let url = self.conversion_url(source["TranscodingUrl"].as_str().ok_or_else(invalid)?, request, &session)?;
+        let audio = audio_streams(source, request.audio.as_ref());
+        let stream = request.audio.is_some().then(|| audio.iter().find(|a| a.selected).map(|a| a.id)).flatten();
+        let url = self.conversion_url(source["TranscodingUrl"].as_str().ok_or_else(invalid)?, request, &session, stream)?;
         Ok(PlaybackSource {
             url: url.into(),
             additional_urls: vec![],
@@ -556,9 +594,11 @@ impl Client {
             part_end_ms: None,
             burned_subtitle: request.burn_subtitle.filter(|index| *index >= 0),
             markers: vec![],
+            audio,
+            previews: None,
         })
     }
-    fn conversion_url(&self, value: &str, request: &PlaybackRequest, session: &str) -> Result<Url> {
+    fn conversion_url(&self, value: &str, request: &PlaybackRequest, session: &str, audio: Option<i64>) -> Result<Url> {
         if value.chars().any(char::is_control) || value.contains('\\') {
             return Err(invalid());
         }
@@ -582,7 +622,7 @@ impl Client {
             .query_pairs()
             .into_owned()
             .filter(|(key, _)| {
-                !matches!(
+                !(audio.is_some() && key.eq_ignore_ascii_case("audiostreamindex")) && !matches!(
                     key.to_ascii_lowercase().as_str(),
                     "subtitlestreamindex"
                         | "alwaysburninsubtitlewhentranscoding"
@@ -606,6 +646,9 @@ impl Client {
                 )
             })
             .collect();
+        if let Some(index) = audio {
+            query.push(("AudioStreamIndex".into(), index.to_string()));
+        }
         query.push(("SubtitleStreamIndex".into(), request.burn_subtitle.unwrap_or(-1).to_string()));
         query.push((
             "AlwaysBurnInSubtitleWhenTranscoding".into(),
@@ -620,10 +663,10 @@ impl Client {
                 ("StartTimeTicks", request.position_ms.checked_mul(10_000).ok_or_else(invalid)?.to_string()),
                 ("CopyTimestamps", "false".into()),
                 ("Static", "false".into()),
-                ("MaxWidth", "1920".into()),
-                ("MaxHeight", "1080".into()),
-                ("VideoBitrate", "8000000".into()),
-                ("AudioBitrate", "192000".into()),
+                ("MaxWidth", request.quality.width().to_string()),
+                ("MaxHeight", request.quality.height.to_string()),
+                ("VideoBitrate", (u64::from(request.quality.kbps) * 1000).to_string()),
+                ("AudioBitrate", AUDIO_BITRATE.to_string()),
                 ("MaxAudioChannels", "2".into()),
                 ("AllowVideoStreamCopy", "false".into()),
                 ("AllowAudioStreamCopy", "false".into()),
@@ -1038,6 +1081,59 @@ impl MediaProvider for Client {
     }
 }
 
+const AUDIO_BITRATE: u64 = 192_000;
+/// A file's soundtracks, with the one asked for, or else the server's default, chosen.
+fn audio_streams(source: &Value, pick: Option<&AudioPick>) -> Vec<AudioStream> {
+    let mut streams: Vec<_> = source["MediaStreams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(128)
+        .filter(|s| s["Type"] == "Audio")
+        .filter_map(|s| {
+            let id = s["Index"].as_i64().filter(|index| (0..=i64::from(i32::MAX)).contains(index))?;
+            let language = s["Language"].as_str().unwrap_or_default().to_owned();
+            let title = s["DisplayTitle"].as_str().or(s["Title"].as_str()).filter(|t| !t.is_empty());
+            let title = title.map(String::from).unwrap_or_else(|| if language.is_empty() { format!("Track {id}") } else { language.clone() });
+            Some(AudioStream { id, title, language, selected: false })
+        })
+        .collect();
+    let asked = pick.and_then(|pick| {
+        streams.iter().position(|s| match pick {
+            AudioPick::Stream(id) => s.id == *id,
+            AudioPick::Language(language) => s.language == *language,
+        })
+    });
+    let default = source["DefaultAudioStreamIndex"].as_i64();
+    let chosen = asked.or_else(|| streams.iter().position(|s| Some(s.id) == default)).unwrap_or(0);
+    if let Some(stream) = streams.get_mut(chosen) {
+        stream.selected = true;
+    }
+    streams
+}
+/// The seek pictures the server has made for a file: the smallest wide enough to read.
+fn previews(trickplay: &Value, item: &str, source: &str) -> Option<Previews> {
+    let sizes = trickplay[source].as_object()?;
+    let number = |v: &Value, key: &str| v[key].as_u64().filter(|n| (1..=1_000_000).contains(n)).map(|n| n as u32);
+    let mut found: Vec<_> = sizes
+        .values()
+        .filter_map(|v| {
+            Some(Previews::Sheets {
+                path: format!("Videos/{item}/Trickplay/{}", number(v, "Width")?),
+                query: format!("mediaSourceId={source}"),
+                columns: number(v, "TileWidth").filter(|n| *n <= 100)?,
+                rows: number(v, "TileHeight").filter(|n| *n <= 100)?,
+                width: number(v, "Width")?,
+                height: number(v, "Height")?,
+                interval_ms: u64::from(number(v, "Interval")?),
+                count: number(v, "ThumbnailCount")?,
+            })
+        })
+        .collect();
+    let width = |p: &Previews| if let Previews::Sheets { width, .. } = p { *width } else { 0 };
+    found.sort_by_key(|p| (width(p) < 200, width(p)));
+    found.into_iter().next()
+}
 fn parse_segments(value: &Value) -> Vec<Marker> {
     value["Items"]
         .as_array()
@@ -1225,7 +1321,7 @@ mod tests {
                             assert_eq!(body["DeviceProfile"]["TranscodingProfiles"][0]["Protocol"], "http");
                             assert_eq!(body["DeviceProfile"]["TranscodingProfiles"][0]["Container"], "mkv");
                             assert_eq!(body["DeviceProfile"]["TranscodingProfiles"][0]["VideoCodec"], "h264");
-                            assert_eq!(body["DeviceProfile"]["CodecProfiles"][0]["Conditions"][1]["Value"], "1080");
+                            assert_eq!(body["DeviceProfile"]["CodecProfiles"][0]["Conditions"][1]["Value"], if body["StartTimeTicks"] == 1234560000u64 { "720" } else { "1080" });
                             let allowed = body["StartTimeTicks"] == 1234560000u64;
                             assert!(allowed || body["StartTimeTicks"] == 10000u64);
                             assert_eq!(body["SubtitleStreamIndex"], if allowed { 4 } else { -1 });
@@ -1233,8 +1329,8 @@ mod tests {
                             (
                                 200,
                                 json!({"PlaySessionId":CONVERTED,"MediaSources":[{"Id":"source-1","SupportsTranscoding":allowed,
-                                "DefaultSubtitleStreamIndex":3,"MediaStreams":[{"Type":"Subtitle","Index":3,"Codec":"subrip","IsExternal":true,"Language":"eng","DisplayTitle":"English","DeliveryUrl":"https://foreign.test/private"}],
-                                "TranscodingUrl":format!("/videos/{MOVIE}/stream.mkv?api_key=stale&PlaySessionId=wrong&StartTimeTicks=0&VideoCodec=h264&AudioCodec=aac&Tag=kept"),"Error":"fixture-token private-password"}]}),
+                                "DefaultSubtitleStreamIndex":3,"MediaStreams":[{"Type":"Audio","Index":1,"Language":"eng"},{"Type":"Audio","Index":2,"Language":"jpn"},{"Type":"Subtitle","Index":3,"Codec":"subrip","IsExternal":true,"Language":"eng","DisplayTitle":"English","DeliveryUrl":"https://foreign.test/private"}],
+                                "TranscodingUrl":format!("/videos/{MOVIE}/stream.mkv?api_key=stale&PlaySessionId=wrong&StartTimeTicks=0&AudioStreamIndex=1&VideoCodec=h264&AudioCodec=aac&Tag=kept"),"Error":"fixture-token private-password"}]}),
                             )
                         } else {
                             (
@@ -1303,6 +1399,8 @@ mod tests {
         let source = client
             .resolve(PlaybackRequest {
                 burn_subtitle: None,
+                quality: Default::default(),
+                audio: None,
                 item: movie.id.clone(),
                 version_id: "source-1".into(),
                 position_ms: 42000,
@@ -1346,6 +1444,8 @@ mod tests {
         assert_eq!(client.child_page(&movie.id, LIBRARY, None).unwrap().items.len(), 1);
         let request = PlaybackRequest {
             burn_subtitle: None,
+            quality: Default::default(),
+            audio: None,
             item: movie.id.clone(),
             version_id: "source-1".into(),
             position_ms: 123456,
@@ -1354,6 +1454,8 @@ mod tests {
         let converted = client
             .resolve(PlaybackRequest {
                 burn_subtitle: Some(4),
+                quality: ConversionQuality::from_key("720p-4"),
+                audio: Some(AudioPick::Language("jpn".into())),
                 item: request.item.clone(),
                 version_id: request.version_id.clone(),
                 position_ms: request.position_ms,
@@ -1371,7 +1473,9 @@ mod tests {
         assert_eq!(query["PlaySessionId"], CONVERTED);
         assert_eq!(query["CopyTimestamps"], "false");
         assert_eq!(query["Static"], "false");
-        assert_eq!(query["MaxHeight"], "1080");
+        assert_eq!((query["MaxHeight"].as_str(), query["VideoBitrate"].as_str()), ("720", "4000000"));
+        assert_eq!(query["AudioStreamIndex"], "2");
+        assert_eq!(converted.audio.iter().map(|a| (a.id, a.selected)).collect::<Vec<_>>(), [(1, false), (2, true)]);
         assert_eq!(query["Tag"], "kept");
         assert_eq!(converted.subtitles.len(), 1);
         assert!(client.subtitle(&converted.subtitles[0].url).unwrap().contains("English subtitle"));
@@ -1392,6 +1496,8 @@ mod tests {
         assert!(client.stop_transcode("not-a-session").is_err());
         let denied = client.resolve(PlaybackRequest {
             burn_subtitle: None,
+            quality: Default::default(),
+            audio: None,
             item: movie.id.clone(),
             version_id: "source-1".into(),
             position_ms: 1,
@@ -1406,7 +1512,7 @@ mod tests {
             format!("/videos/{USER}/stream.mkv"),
             format!("/videos/{MOVIE}/stream.mkv#private"),
         ] {
-            assert!(client.conversion_url(&value, &request, CONVERTED).is_err())
+            assert!(client.conversion_url(&value, &request, CONVERTED, None).is_err())
         }
         let updated = client.apply_watch(&movie.id, &WatchState { position_ms: 0, watched: true, updated_at: None }).unwrap();
         assert!(updated.watch.watched);
@@ -1415,6 +1521,13 @@ mod tests {
         assert!(client.detail(&foreign).is_err());
         assert!(client.artwork("https://foreign.test/secret", 100, 100).is_err());
         server.join().unwrap();
+    }
+    #[test]
+    fn seek_pictures_use_the_smallest_readable_size() {
+        let size = |width: u32| json!({"Width":width,"Height":width*9/16,"TileWidth":10,"TileHeight":10,"ThumbnailCount":40,"Interval":10000});
+        let found = previews(&json!({"source-1":{"160":size(160),"640":size(640),"320":size(320)}}), MOVIE, "source-1");
+        assert_eq!(found.unwrap().at(0).path, format!("Videos/{MOVIE}/Trickplay/320/0.jpg?mediaSourceId=source-1"));
+        assert!(previews(&Value::Null, MOVIE, "source-1").is_none());
     }
     #[test]
     fn multipart_offsets_and_progress_target_the_actual_part() {
@@ -1488,6 +1601,8 @@ mod tests {
                 position_ms: 400000,
                 mode: PlaybackMode::Direct,
                 burn_subtitle: None,
+                quality: Default::default(),
+                audio: None,
             })
             .unwrap();
         assert!(source.url.contains(&format!("/Videos/{PART}/stream")));

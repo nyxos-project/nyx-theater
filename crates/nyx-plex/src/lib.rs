@@ -479,6 +479,10 @@ impl Client {
         }
     }
     pub fn detail(&self, key: &ItemId) -> Result<MediaItem> {
+        self.detail_value(key).map(|(item, _)| item)
+    }
+    /// The title, with what the server sent for it.
+    fn detail_value(&self, key: &ItemId) -> Result<(MediaItem, Value)> {
         self.validate_item(key)?;
         let v = self.get(
             &format!("/library/metadata/{}", id(&key.id)?),
@@ -492,8 +496,18 @@ impl Client {
         v["MediaContainer"]["Metadata"]
             .as_array()
             .and_then(|a| a.first())
-            .and_then(|v| parse_item(v, &self.server, ""))
+            .and_then(|v| Some((parse_item(v, &self.server, "")?, v.clone())))
             .ok_or(ProviderError::InvalidResponse)
+    }
+    /// A seek preview picture, from the paths in [`Previews`].
+    pub fn preview(&self, path: &str) -> Result<Vec<u8>> {
+        if !path.starts_with("/library/parts/") {
+            return Err(ProviderError::InvalidResponse);
+        }
+        let r = response(self.http.get(self.url(path)?).headers(headers(&self.client_id, Some(&self.token))?).send())?;
+        let mut bytes = Vec::new();
+        r.take(1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| ProviderError::Offline)?;
+        if bytes.len() > 1024 * 1024 { Err(ProviderError::InvalidResponse) } else { Ok(bytes) }
     }
     pub fn child_page(&self, key: &ItemId, library: &str, cursor: Option<&str>) -> Result<Page<MediaItem>> {
         self.validate_item(key)?;
@@ -507,7 +521,7 @@ impl Client {
     }
     pub fn resolve(&self, request: PlaybackRequest) -> Result<PlaybackSource> {
         self.validate_item(&request.item)?;
-        let item = self.detail(&request.item)?;
+        let (item, raw) = self.detail_value(&request.item)?;
         let (media_index, version) =
             item.versions.iter().enumerate().find(|(_, v)| v.id == request.version_id).ok_or(ProviderError::NotFound)?;
         if version.parts.is_empty() || version.parts.len() > 64 {
@@ -523,7 +537,7 @@ impl Client {
         let (index, start, total) = nyx_media_model::parts::locate(&durations, request.position_ms)?;
         let clamped = request.position_ms.min(total.saturating_sub(1));
         let mut source = if request.mode == PlaybackMode::Transcode {
-            self.transcode_source(&item.id, media_index, index, clamped.saturating_sub(start))?
+            self.transcode_source(&item.id, media_index, index, clamped.saturating_sub(start), request.quality)?
         } else {
             let mut url = self.url(&version.parts[index])?;
             url.query_pairs_mut().append_pair("X-Plex-Token", self.token.expose());
@@ -538,16 +552,28 @@ impl Client {
                 duration_ms: None,
                 part_end_ms: None,
                 burned_subtitle: None,
-            markers: vec![],
+                markers: vec![],
+                audio: vec![],
+                previews: None,
             }
         };
         source.stream_offset_ms = if request.mode == PlaybackMode::Transcode { clamped } else { start };
         source.duration_ms = has_duration.then_some(total);
         source.markers = item.metadata.markers;
+        if version.parts.len() == 1 {
+            source.previews = previews(&raw["Media"][media_index]["Part"][0]);
+        }
         source.part_end_ms = (version.parts.len() > 1).then_some(start + durations[index]);
         Ok(source)
     }
-    fn transcode_source(&self, item: &ItemId, media_index: usize, part_index: usize, position_ms: u64) -> Result<PlaybackSource> {
+    fn transcode_source(
+        &self,
+        item: &ItemId,
+        media_index: usize,
+        part_index: usize,
+        position_ms: u64,
+        quality: ConversionQuality,
+    ) -> Result<PlaybackSource> {
         let session = uuid::Uuid::new_v4().to_string();
         // A progressive Matroska stream avoids HLS subrequests needing credentials
         // in global FFmpeg headers. Seeking restarts conversion at the new offset.
@@ -558,7 +584,7 @@ impl Client {
             ("protocol", "http".into()), ("directPlay", "0".into()),
             ("directStream", "0".into()), ("directStreamAudio", "0".into()),
             ("offset", format!("{:.3}", position_ms as f64 / 1000.0)),
-            ("videoResolution", "1920x1080".into()), ("videoBitrate", "8000".into()),
+            ("videoResolution", format!("{}x{}", quality.width(), quality.height)), ("videoBitrate", quality.kbps.to_string()),
             ("audioChannelCount", "2".into()), ("subtitles", "embedded".into()),
             ("advancedSubtitles", "text".into()), ("X-Plex-Client-Profile-Name", "Generic".into()),
             ("X-Plex-Client-Profile-Extra", "add-transcode-target(type=videoProfile&context=streaming&protocol=http&container=mkv&videoCodec=h264&audioCodec=aac&subtitleCodec=srt&replace=true)".into()),
@@ -593,6 +619,8 @@ impl Client {
             part_end_ms: None,
             burned_subtitle: None,
             markers: vec![],
+            audio: vec![],
+            previews: None,
         })
     }
     /// Idempotent cleanup of this playback's UUID, never a server-wide stop.
@@ -696,6 +724,12 @@ impl Client {
     }
 }
 
+/// The seek pictures the server has made for a file, if any.
+fn previews(part: &Value) -> Option<Previews> {
+    let made = part["indexes"].as_str()?.split(',').any(|kind| kind == "sd");
+    let key = part["id"].as_u64().or_else(|| part["id"].as_str()?.parse().ok())?;
+    made.then(|| Previews::Frames { path: format!("/library/parts/{key}/indexes/sd") })
+}
 pub fn parse_item(v: &Value, server: &ServerId, library: &str) -> Option<MediaItem> {
     let kind = match v["type"].as_str()? {
         "movie" | "clip" => MediaKind::Movie,
@@ -851,7 +885,7 @@ mod tests {
     fn movie() -> Value {
         serde_json::json!({"ratingKey":"42","type":"movie","title":"Fixture movie","librarySectionID":1,
         "duration":600000,"viewOffset":120000,"editionTitle":"Director's cut", "Guid":[{"id":"tmdb://123"},{"id":"imdb://tt123"}],
-        "thumb":"/library/metadata/42/thumb/1", "Media":[{"id":7,"videoCodec":"h264","height":1080,"Part":[{"key":"/library/parts/8/file.mkv"}]},{"id":9,"videoCodec":"hevc","height":2160,"Part":[{"key":"/library/parts/10/file.mkv"}]},
+        "thumb":"/library/metadata/42/thumb/1", "Media":[{"id":7,"videoCodec":"h264","height":1080,"Part":[{"id":8,"indexes":"sd","key":"/library/parts/8/file.mkv"}]},{"id":9,"videoCodec":"hevc","height":2160,"Part":[{"key":"/library/parts/10/file.mkv"}]},
         {"id":11,"videoCodec":"h264","Part":[{"key":"/library/parts/12/first.mkv","duration":300000},{"key":"/library/parts/13/second.mkv","duration":300000}]}]})
     }
     #[test]
@@ -1064,6 +1098,8 @@ mod tests {
         let source = client
             .resolve(PlaybackRequest {
                 burn_subtitle: None,
+                quality: Default::default(),
+                audio: None,
                 item: item.id.clone(),
                 version_id: "7".into(),
                 position_ms: 120000,
@@ -1073,6 +1109,7 @@ mod tests {
         let url = Url::parse(&source.url).unwrap();
         assert_eq!(url.path(), "/library/parts/8/file.mkv");
         assert_eq!(source.markers.len(), 1);
+        assert_eq!(source.previews, Some(Previews::Frames { path: "/library/parts/8/indexes/sd".into() }));
         assert_eq!(source.markers[0].kind, Some(MarkerKind::Credits));
         assert_eq!(url.query_pairs().find(|(k, _)| k == "X-Plex-Token").unwrap().1, "fixture-token");
         assert!(source.headers.is_empty());
@@ -1090,6 +1127,8 @@ mod tests {
         let joined = client
             .resolve(PlaybackRequest {
                 burn_subtitle: None,
+                quality: Default::default(),
+                audio: None,
                 item: item.id.clone(),
                 version_id: "11".into(),
                 position_ms: 400000,
@@ -1107,6 +1146,8 @@ mod tests {
                 position_ms: 400000,
                 mode: PlaybackMode::Transcode,
                 burn_subtitle: None,
+                quality: Default::default(),
+                audio: None,
             })
             .unwrap();
         assert_eq!(multi.stream_offset_ms, 400000);
@@ -1114,6 +1155,8 @@ mod tests {
         let converted = client
             .resolve(PlaybackRequest {
                 burn_subtitle: None,
+                quality: ConversionQuality::from_key("720p-4"),
+                audio: None,
                 item: item.id.clone(),
                 version_id: "9".into(),
                 position_ms: 123456,
@@ -1127,10 +1170,13 @@ mod tests {
         let q: std::collections::HashMap<_, _> = converted_url.query_pairs().into_owned().collect();
         assert_eq!(q["X-Plex-Token"], "fixture-token");
         assert_eq!(q["session"], converted.session_id);
+        assert_eq!((q["videoResolution"].as_str(), q["videoBitrate"].as_str()), ("1280x720", "4000"));
         client.stop_transcode(&converted.session_id).unwrap(); // 404 is an already-finished session.
         assert!(client.stop_transcode("not-a-session").is_err());
         let refused = client.resolve(PlaybackRequest {
             burn_subtitle: None,
+            quality: Default::default(),
+            audio: None,
             item: item.id.clone(),
             version_id: "9".into(),
             position_ms: 1000,

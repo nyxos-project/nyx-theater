@@ -1,7 +1,7 @@
 //! Media Player's shared controls, wired to Theater's player session.
 use crate::{playback::Playback, prefs, widgets, window};
 use gtk::{gdk, glib, prelude::*};
-use nyx_media_model::{MarkerKind, MediaItem, MediaKind};
+use nyx_media_model::{ConversionQuality, MarkerKind, MediaItem, MediaKind};
 use nyx_playback::controls::{self, OsdControls, SeekWidgets, choice, fill_menu};
 use std::{
     cell::{Cell, RefCell},
@@ -84,6 +84,13 @@ pub fn seek_by(player: &Rc<RefCell<Playback>>, delta: f64) {
 }
 /// Move to the next audio or subtitle track; subtitles go through Off.
 pub fn cycle_track(player: &Rc<RefCell<Playback>>, kind: &str) {
+    let streams = if kind == "audio" { player.borrow().conversion_audio().to_vec() } else { vec![] };
+    if streams.len() > 1 {
+        let next = next_track(streams.iter().position(|s| s.selected), streams.len(), false).unwrap_or(0);
+        player.borrow_mut().choose_conversion_audio(streams[next].id);
+        flash(&streams[next].title);
+        return;
+    }
     let (tracks, sidecars) = {
         let p = player.borrow();
         let tracks: Vec<_> = p
@@ -110,7 +117,7 @@ pub fn cycle_track(player: &Rc<RefCell<Playback>>, kind: &str) {
         player.borrow_mut().choose_track(if kind == "sub" { "sid" } else { "aid" }, &id.to_string());
         flash(label);
     } else if let Some((id, label)) = sidecars.get(next - tracks.len()) {
-        Playback::select_external_subtitle(player, *id);
+        Playback::choose_external_subtitle(player, *id);
         flash(label);
     }
 }
@@ -388,10 +395,11 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
     FLASH.with(|f| *f.borrow_mut() = Some(flash.clone()));
 
     let seek = SeekWidgets::new();
+    let seek_scale = seek.seek.clone();
     let options = prefs::get();
     let controls = OsdControls::new(&seek.root, options.volume, 1.0, options.muted);
     controls.audio.set_tooltip_text(Some("Audio track (A)"));
-    controls.shape.set_tooltip_text(Some("Picture: shape and fill"));
+    controls.shape.set_tooltip_text(Some("Picture: shape, fill and quality"));
     controls.subs.set_tooltip_text(Some("Subtitles (S)"));
     controls.prev.connect_clicked(|_| crate::playlists::advance(-1));
     controls.next.connect_clicked(|_| crate::playlists::advance(1));
@@ -464,7 +472,7 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
             let (p, pop) = (p.clone(), pop.clone());
             let selected = (p.borrow().number("speed") - speed).abs() < 0.01;
             content.append(&choice(&format!("{speed}×"), if speed == 1.0 { "normal" } else { "" }, selected, move || {
-                p.borrow().set_number("speed", speed);
+                p.borrow().set_speed(speed);
                 pop.popdown();
             }));
         }
@@ -493,14 +501,23 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
                     pop.popdown();
                 }));
             }
+            let streams = if kind == "audio" { p.borrow().conversion_audio().to_vec() } else { vec![] };
+            let tracks = if streams.is_empty() { tracks } else { vec![] };
+            for stream in &streams {
+                let (p, pop, id) = (p.clone(), pop.clone(), stream.id);
+                content.append(&choice(&stream.title, &stream.language, stream.selected, move || {
+                    p.borrow_mut().choose_conversion_audio(id);
+                    pop.popdown();
+                }));
+            }
             let external = if kind == "sub" { p.borrow().subtitle_options() } else { vec![] };
-            if tracks.is_empty() && external.is_empty() {
+            if tracks.is_empty() && external.is_empty() && streams.is_empty() {
                 content.append(&widgets::label(if kind == "audio" { "No sound" } else { "No subtitles" }, "dim"));
             }
             for (id, title, language, selected) in external {
                 let (p, pop) = (p.clone(), pop.clone());
                 content.append(&choice(&title, &language, selected, move || {
-                    crate::playback::Playback::select_external_subtitle(&p, id);
+                    Playback::choose_external_subtitle(&p, id);
                     pop.popdown();
                 }));
             }
@@ -571,6 +588,7 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
     let fill = Rc::new(Cell::new(false));
     let (p, pic) = (player.clone(), picture.clone());
     fill_menu(&controls.shape, move |content, pop| {
+        let pop_quality = pop.clone();
         content.append(&widgets::label("SHAPE", "popover-heading"));
         for (ratio, label) in [("-1", "As made"), ("16:9", "16:9"), ("4:3", "4:3"), ("2.35:1", "2.35:1"), ("1:1", "Square")] {
             let selected = p.borrow().shape == ratio;
@@ -587,6 +605,23 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
             pic.set_content_fit(if fill.get() { gtk::ContentFit::Cover } else { gtk::ContentFit::Contain });
             pop.popdown();
         }));
+        // A file on this computer has no server to convert it.
+        if p.borrow().media().is_some() {
+            content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            content.append(&widgets::label("QUALITY", "popover-heading"));
+            let current = p.borrow().quality();
+            for quality in std::iter::once(None).chain(ConversionQuality::ALL.map(Some)) {
+                let (label, detail) = match quality {
+                    None => ("Original".to_owned(), "plays directly".to_owned()),
+                    Some(q) => (format!("{}p", q.height), format!("{} Mbps", q.kbps / 1000)),
+                };
+                let (p, pop) = (p.clone(), pop_quality.clone());
+                content.append(&choice(&label, &detail, current == quality, move || {
+                    p.borrow_mut().set_quality(quality);
+                    pop.popdown();
+                }));
+            }
+        }
     });
     let weak = Rc::downgrade(player);
     let subtitle_player = Rc::downgrade(player);
@@ -775,7 +810,9 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
             if let Some(pill) = skip_pill.upgrade() {
                 pill.set_visible(false);
             }
-            if kind == MarkerKind::Credits && crate::playlists::can_step(1) {
+            if kind == MarkerKind::Credits && crate::inhibit::stops_after_this() {
+                crate::inhibit::finish_after_this(&player);
+            } else if kind == MarkerKind::Credits && crate::playlists::can_step(1) {
                 crate::playlists::advance(1);
                 flash("Next episode");
             } else {
@@ -1013,6 +1050,7 @@ pub fn build(player: &Rc<RefCell<Playback>>) -> gtk::Overlay {
         }
         glib::ControlFlow::Continue
     });
+    crate::seek_preview::install(&overlay, &seek_scale, player);
     install_cover(&overlay);
     overlay
 }

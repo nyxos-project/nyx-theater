@@ -1,6 +1,9 @@
 //! Theater's playback policy; rendering and client FFI live in nyx-playback.
 use gtk::{glib, prelude::*};
-use nyx_media_model::{MediaItem, PlaybackMode, PlaybackProgress, PlaybackRequest, PlaybackSource, PlaybackState};
+use crate::prefs::{SeriesPrefs, TrackPick};
+use nyx_media_model::{
+    AudioPick, AudioStream, ConversionQuality, MediaItem, PlaybackMode, PlaybackProgress, PlaybackRequest, PlaybackSource, PlaybackState, Previews,
+};
 use nyx_playback::{
     mpv::{Data, EndReason, Event, FORMAT_DOUBLE, FORMAT_FLAG, FORMAT_INT64, FORMAT_NODE, Mpv},
     video,
@@ -79,6 +82,12 @@ pub struct Playback {
     /// Where the stream last ended early and was reopened; a second early end there is a
     /// failure, not another retry.
     early_end_at: Option<f64>,
+    /// Soundtracks the server can convert with, and the one asked for.
+    audio_streams: Vec<AudioStream>,
+    audio_choice: Option<AudioPick>,
+    previews: Option<Previews>,
+    /// This show's choices, until its tracks are known.
+    remembered: Option<SeriesPrefs>,
 }
 impl Playback {
     pub fn attach(window: &gtk::ApplicationWindow, failure: Failure) -> Rc<RefCell<Self>> {
@@ -258,7 +267,8 @@ impl Playback {
                                 p.seek(position);
                                 p.position = position;
                             }
-                            if let Some(aid) = p.preferred_audio_id.clone() {
+                            // A conversion carries one soundtrack, whatever the file's numbering.
+                            if let Some(aid) = p.preferred_audio_id.clone().filter(|_| !p.is_transcoding()) {
                                 p.set_string("aid", &aid);
                             }
                             match p.preferred_subtitle() {
@@ -273,6 +283,7 @@ impl Playback {
                                 None if !crate::prefs::get().auto_subtitles => p.set_string("sid", "no"),
                                 _ => {}
                             }
+                            p.apply_remembered();
                             if p.initial_paused {
                                 p.set_string("pause", "yes");
                                 p.paused = true;
@@ -291,7 +302,10 @@ impl Playback {
                             }
                             crate::inhibit::set_playing(p.loaded && !p.paused);
                         }
-                        Event::Property { name, data: Data::Node(value) } if name == "track-list" => p.tracks = value,
+                        Event::Property { name, data: Data::Node(value) } if name == "track-list" => {
+                            p.tracks = value;
+                            p.apply_remembered();
+                        }
                         Event::Property { name, data: Data::Node(value) } if name == "chapter-list" => p.chapters = value,
                         Event::EndFile { reason: EndReason::Eof, error: None } if p.loaded && p.pending_starts == 0 => {
                             p.handle_eof(&mut retry, &mut failed, &mut completed, &mut finished_item);
@@ -326,6 +340,7 @@ impl Playback {
                     && autoplay_next
                     && up_next_seconds > 0
                     && p.duration > 60.0
+                    && !crate::inhibit::stops_after_this()
                     && p.duration - p.position <= up_next_seconds as f64
                     && !crate::playlists::has_queue()
                 {
@@ -346,7 +361,9 @@ impl Playback {
                 {
                     crate::window::preview_up_next(next);
                 }
-                if completed {
+                if completed && crate::inhibit::stops_after_this() {
+                    crate::inhibit::finish_after_this(&player);
+                } else if completed {
                     let more = if crate::playlists::has_queue() {
                         let more = crate::playlists::can_step(1);
                         if more {
@@ -451,7 +468,11 @@ impl Playback {
         self.requested_server = None;
         self.subtitles.clear();
         self.subtitle_tracks.clear();
+        self.audio_streams.clear();
+        self.previews = None;
         if reset_user_choices {
+            self.audio_choice = None;
+            self.remembered = None;
             self.subtitle_choice = None;
             self.preferred_audio_id = None;
             self.base_mode = None;
@@ -536,6 +557,16 @@ impl Playback {
             self.base_mode = Some(source.mode);
         }
         self.subtitles = source.subtitles;
+        self.audio_streams = source.audio;
+        self.previews = source.previews;
+        if reset_user_choices && let Some(series) = crate::prefs::for_series(&item) {
+            if let Some(speed) = series.speed {
+                self.speed = speed.clamp(0.25, 4.0);
+                self.set_number("speed", self.speed);
+            }
+            self.audio_choice = audio_language(&series);
+            self.remembered = Some(series);
+        }
         self.remote = Some(Remote::new(client, item, source.session_id, version_id, source.mode, allow_transcode));
         Ok(())
     }
@@ -558,6 +589,7 @@ impl Playback {
                         .preferred_subtitle()
                         .and_then(|id| p.subtitles.iter().find(|track| track.id == id && track.burn_in).map(|_| id))
                         .or(Some(-1)),
+                    audio: p.audio_choice.clone(),
                 })
                 .or_else(|| p.pending.clone());
             let Some(plan) = plan else { return };
@@ -575,6 +607,8 @@ impl Playback {
         };
         let (plan, generation, position) = prepared;
         crate::window::status(&format!("Preparing {} playback…", plan.client.label()));
+        // Settings belong to this thread; a worker would read the defaults.
+        let quality = conversion_quality();
         let worker = plan.clone();
         let label = plan.client.label();
         let weak = Rc::downgrade(player);
@@ -582,6 +616,8 @@ impl Playback {
             move || {
                 worker.client.resolve(PlaybackRequest {
                     burn_subtitle: worker.burn_subtitle,
+                    quality,
+                    audio: worker.audio,
                     item: worker.item.id,
                     version_id: worker.version,
                     position_ms: (position * 1000.0) as u64,
@@ -699,9 +735,96 @@ impl Playback {
         self.seek(starts[index]);
         Some(list[index]["title"].as_str().map(String::from).unwrap_or_else(|| format!("Chapter {}", index + 1)))
     }
+    /// Follow what was chosen for this show's last episode, once the tracks are known.
+    fn apply_remembered(&mut self) {
+        if !self.loaded || self.remembered.is_none() || self.tracks.as_array().is_none_or(|t| t.is_empty()) {
+            return;
+        }
+        let Some(series) = self.remembered.take() else { return };
+        let tracks = |kind: &str| -> Vec<(String, TrackPick)> {
+            let all = self.tracks.as_array().into_iter().flatten();
+            all.filter(|t| t["type"].as_str() == Some(kind)).map(|t| (t["id"].to_string(), track_pick(t))).collect()
+        };
+        let (audio, subs) = (tracks("audio"), tracks("sub"));
+        if let Some(pick) = &series.audio
+            && !self.is_transcoding()
+            && let Some(at) = best_track(pick, audio.iter().map(|(_, t)| t))
+        {
+            self.pick_track("aid", &audio[at].0);
+        }
+        if series.subtitles_off {
+            self.pick_track("sid", "no");
+        } else if let Some(pick) = &series.subtitle {
+            if let Some(at) = best_track(pick, subs.iter().map(|(_, t)| t)) {
+                self.pick_track("sid", &subs[at].0);
+            } else {
+                let files: Vec<_> =
+                    self.subtitles.iter().map(|t| TrackPick { language: t.language.clone(), title: t.title.clone() }).collect();
+                if let Some(at) = best_track(pick, files.iter()) {
+                    let id = self.subtitles[at].id;
+                    self.subtitle_choice = Some(id);
+                    self.queue_subtitle_request(id, self.generation);
+                }
+            }
+        }
+    }
+    fn remember(&self, change: impl FnOnce(&mut SeriesPrefs)) {
+        if let Some(media) = self.media() {
+            crate::prefs::remember_for_series(media, change);
+        }
+    }
+    /// Soundtracks to offer while the server converts, when it can switch between them.
+    pub fn conversion_audio(&self) -> &[AudioStream] {
+        if self.is_transcoding() { &self.audio_streams } else { &[] }
+    }
+    /// Convert again with another soundtrack, from here.
+    pub fn choose_conversion_audio(&mut self, id: i64) {
+        let Some(stream) = self.audio_streams.iter().find(|s| s.id == id).cloned() else { return };
+        self.audio_choice = Some(AudioPick::Stream(id));
+        self.remember(|s| s.audio = Some(TrackPick { language: stream.language, title: stream.title }));
+        self.queue_stream_request(self.position, self.paused, PlaybackMode::Transcode);
+    }
+    /// The quality in use when the server converts; None when it plays the file itself.
+    pub fn quality(&self) -> Option<ConversionQuality> {
+        self.is_transcoding().then(conversion_quality)
+    }
+    /// Convert at `quality`, or play the file itself, from here.
+    pub fn set_quality(&mut self, quality: Option<ConversionQuality>) {
+        if self.media().is_none() || self.quality() == quality {
+            return;
+        }
+        if let Some(quality) = quality {
+            crate::prefs::update(|p| p.conversion_quality = quality.key());
+        } else if self.burned_subtitle.is_some() {
+            // Only a conversion can draw these.
+            self.subtitle_choice = Some(-1);
+        }
+        let mode = if quality.is_some() { PlaybackMode::Transcode } else { PlaybackMode::Direct };
+        self.base_mode = Some(mode);
+        self.queue_stream_request(self.position, self.paused, mode);
+    }
+    pub fn previews(&self) -> Option<(crate::servers::Client, Previews)> {
+        Some((self.remote.as_ref()?.client.clone(), self.previews.clone()?))
+    }
+    /// Pick a track, and keep it for the rest of the show.
     pub fn choose_track(&mut self, property: &str, id: &str) {
+        let pick = self.tracks.as_array().into_iter().flatten().find(|t| {
+            t["type"].as_str() == Some(if property == "aid" { "audio" } else { "sub" }) && is_track(t, id)
+        });
+        let pick = pick.map(track_pick);
+        self.remember(|s| match property {
+            "aid" => s.audio = pick,
+            _ => (s.subtitle, s.subtitles_off) = (pick, id == "no"),
+        });
+        self.pick_track(property, id);
+    }
+    fn pick_track(&mut self, property: &str, id: &str) {
         if property == "aid" {
             self.preferred_audio_id = Some(id.to_owned());
+            // The server counts streams as FFmpeg does, so a conversion can keep this one.
+            let index = self.tracks.as_array().into_iter().flatten().find(|t| t["type"] == "audio" && is_track(t, id));
+            let index = index.and_then(|t| t["ff-index"].as_i64());
+            self.audio_choice = self.audio_streams.iter().find(|s| Some(s.id) == index).map(|s| AudioPick::Stream(s.id));
         }
         if property == "sid" {
             self.subtitle_load = self.subtitle_load.wrapping_add(1);
@@ -725,7 +848,17 @@ impl Playback {
     pub fn subtitles_burned(&self) -> bool {
         self.burned_subtitle.is_some()
     }
-    pub fn select_external_subtitle(player: &Rc<RefCell<Self>>, id: i64) {
+    /// Pick a subtitle file, and keep it for the rest of the show.
+    pub fn choose_external_subtitle(player: &Rc<RefCell<Self>>, id: i64) {
+        {
+            let p = player.borrow();
+            let pick = p.subtitles.iter().find(|t| t.id == id);
+            let pick = pick.map(|t| TrackPick { language: t.language.clone(), title: t.title.clone() });
+            p.remember(|s| (s.subtitle, s.subtitles_off) = (pick, false));
+        }
+        Self::select_external_subtitle(player, id);
+    }
+    fn select_external_subtitle(player: &Rc<RefCell<Self>>, id: i64) {
         let prepared = {
             let mut p = player.borrow_mut();
             let Some(track) = p.subtitles.iter().find(|track| track.id == id).cloned() else { return };
@@ -856,7 +989,9 @@ impl Playback {
         self.set_string("mute", if crate::prefs::get().muted { "yes" } else { "no" });
     }
     pub fn set_speed(&self, value: f64) {
-        self.set_number("speed", value.clamp(0.25, 4.0));
+        let value = value.clamp(0.25, 4.0);
+        self.remember(|s| s.speed = Some(value));
+        self.set_number("speed", value);
     }
     pub fn apply_playback_prefs(&self) {
         let s = crate::prefs::get();
@@ -968,6 +1103,11 @@ impl Playback {
         self.has_video() && !self.paused
     }
     pub fn close(&mut self) {
+        crate::inhibit::forget_after_this();
+        self.audio_streams.clear();
+        self.audio_choice = None;
+        self.previews = None;
+        self.remembered = None;
         crate::playlists::clear_queue();
         crate::window::reset_up_next();
         self.finish_remote(false);
@@ -1059,6 +1199,31 @@ struct StreamPlan {
     subtitle_choice: Option<i64>,
     mode: PlaybackMode,
     burn_subtitle: Option<i64>,
+    audio: Option<AudioPick>,
+}
+pub fn conversion_quality() -> ConversionQuality {
+    ConversionQuality::from_key(&crate::prefs::get().conversion_quality)
+}
+/// The language to convert a show's sound in, from an earlier choice.
+pub fn audio_language(series: &SeriesPrefs) -> Option<AudioPick> {
+    series.audio.as_ref().filter(|a| !a.language.is_empty()).map(|a| AudioPick::Language(a.language.clone()))
+}
+/// Whether `id`, as mpv's `aid` and `sid` take it, names this track.
+fn is_track(track: &serde_json::Value, id: &str) -> bool {
+    id.parse::<i64>().is_ok_and(|id| track["id"].as_i64() == Some(id))
+}
+fn track_pick(track: &serde_json::Value) -> TrackPick {
+    let text = |key: &str| track[key].as_str().unwrap_or_default().to_owned();
+    TrackPick { language: text("lang"), title: text("title") }
+}
+/// The track most like an earlier choice: the same one, else the first in its language.
+fn best_track<'a>(pick: &TrackPick, tracks: impl Iterator<Item = &'a TrackPick>) -> Option<usize> {
+    let tracks: Vec<_> = tracks.collect();
+    tracks.iter().position(|t| *t == pick).or_else(|| {
+        tracks.iter().position(|t| {
+            if pick.language.is_empty() { !pick.title.is_empty() && t.title == pick.title } else { t.language == pick.language }
+        })
+    })
 }
 
 struct Remote {
@@ -1172,6 +1337,17 @@ impl Remote {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    #[test]
+    fn an_earlier_track_choice_finds_its_match() {
+        let track = |language: &str, title: &str| TrackPick { language: language.into(), title: title.into() };
+        let tracks = [track("eng", "Stereo"), track("jpn", "Stereo"), track("jpn", "Commentary"), track("", "Extra")];
+        let best = |pick: TrackPick| best_track(&pick, tracks.iter());
+        assert_eq!(best(track("jpn", "Commentary")), Some(2));
+        assert_eq!(best(track("jpn", "Surround")), Some(1));
+        assert_eq!(best(track("", "Extra")), Some(3));
+        assert_eq!(best(track("fre", "Stereo")), None);
+        assert_eq!(best(track("", "")), None);
+    }
     #[test]
     fn a_stream_that_keeps_ending_early_is_reopened_once() {
         assert!(!ended_there_before(None, 100.0));

@@ -85,6 +85,12 @@ impl Client {
             Self::Jellyfin(client) => client.subtitle(url),
         }
     }
+    pub fn preview(&self, path: &str) -> Result<Vec<u8>, ProviderError> {
+        match self {
+            Self::Plex(c) => c.preview(path),
+            Self::Jellyfin(c) => c.preview(path),
+        }
+    }
     pub fn artwork(&self, key: &str, width: u32, height: u32) -> Result<Vec<u8>, ProviderError> {
         match self {
             Self::Plex(c) => c.artwork(key, width, height),

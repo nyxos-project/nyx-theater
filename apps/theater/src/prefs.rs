@@ -53,6 +53,50 @@ pub struct Prefs {
     pub auto_collections_quality: bool,
     pub auto_collections_seasonal: bool,
     pub seerr_notified_fulfilled: Vec<u64>,
+    /// How large converted video may be, as [`nyx_media_model::ConversionQuality::key`].
+    pub conversion_quality: String,
+    /// Speed and tracks chosen while watching each show.
+    pub series: std::collections::BTreeMap<String, SeriesPrefs>,
+}
+/// A track by what it says it is, since its number differs between files.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackPick {
+    pub language: String,
+    pub title: String,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeriesPrefs {
+    /// When it was last changed (Unix seconds); the oldest shows are forgotten first.
+    pub used: i64,
+    pub speed: Option<f64>,
+    pub subtitles_off: bool,
+    pub audio: Option<TrackPick>,
+    pub subtitle: Option<TrackPick>,
+}
+const MAX_SERIES: usize = 200;
+pub fn series_key(item: &nyx_media_model::MediaItem) -> Option<String> {
+    item.series.as_ref().map(|id| format!("{:?}:{}:{}", id.server.provider, id.server.id, id.id))
+}
+fn remember(all: &mut std::collections::BTreeMap<String, SeriesPrefs>, key: String, now: i64, change: impl FnOnce(&mut SeriesPrefs)) {
+    let entry = all.entry(key).or_default();
+    entry.used = now;
+    change(entry);
+    while all.len() > MAX_SERIES {
+        let Some(oldest) = all.iter().min_by_key(|(_, s)| s.used).map(|(key, _)| key.clone()) else { break };
+        all.remove(&oldest);
+    }
+}
+/// Keep a choice made while watching `item` for the rest of its show.
+pub fn remember_for_series(item: &nyx_media_model::MediaItem, change: impl FnOnce(&mut SeriesPrefs)) {
+    let Some(key) = series_key(item) else { return };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    update(|p| remember(&mut p.series, key, now, change));
+}
+pub fn for_series(item: &nyx_media_model::MediaItem) -> Option<SeriesPrefs> {
+    let key = series_key(item)?;
+    get().series.get(&key).cloned()
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -103,6 +147,8 @@ impl Default for Prefs {
             auto_collections_quality: true,
             auto_collections_seasonal: true,
             seerr_notified_fulfilled: Vec::new(),
+            conversion_quality: nyx_media_model::ConversionQuality::default().key(),
+            series: Default::default(),
         }
     }
 }
@@ -146,6 +192,25 @@ pub fn sanitized_up_next_seconds(s: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn show_choices_round_trip_and_the_oldest_are_forgotten() {
+        let mut p = Prefs::default();
+        for n in 0..=MAX_SERIES {
+            remember(&mut p.series, format!("show-{n}"), n as i64, |s| s.speed = Some(1.5));
+        }
+        assert_eq!(p.series.len(), MAX_SERIES);
+        assert!(!p.series.contains_key("show-0"));
+        remember(&mut p.series, "show-1".into(), 900, |s| s.audio = Some(TrackPick { language: "jpn".into(), title: "".into() }));
+        remember(&mut p.series, "new".into(), 901, |s| s.subtitles_off = true);
+        assert!(p.series.contains_key("show-1") && !p.series.contains_key("show-2"));
+        let saved = serde_json::to_string(&p).unwrap();
+        let loaded: Prefs = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.series, p.series);
+        assert_eq!(loaded.series["show-1"].speed, Some(1.5));
+        let old: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(old.series.is_empty());
+        assert_eq!(old.conversion_quality, "1080p-8");
+    }
     #[test]
     fn older_preferences_get_medium_posters_and_choices_round_trip() {
         let old: Prefs = serde_json::from_str("{}").unwrap();
